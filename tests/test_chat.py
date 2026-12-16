@@ -11,7 +11,8 @@ from typing import Mapping
 
 from minion.boundary import Boundary
 from minion.chat import ChatModel, Frontier, LlamaCpp
-from minion.loop import Edit, Exec, Message, ModelError, ModelTurn, Read, run
+from minion.history import History, RecordedRun, Usage
+from minion.loop import Edit, Exec, Message, ModelError, ModelTurn, Read, RunResult, run
 
 
 class _Queue:
@@ -299,6 +300,44 @@ class ChatTests(unittest.TestCase):
             Frontier("http://127.0.0.1:9", "m", "dummy-value\n")
         self.assertNotIn("dummy-value", str(caught.exception))
 
+    def test_response_usage_is_recorded(self) -> None:
+        payload = {
+            "usage": {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 99},
+            "choices": [{"message": {"content": "done"}}],
+        }
+        result, recorded = _record_usage(payload)
+        self.assertEqual(result.status, "finished")
+        self.assertEqual(result.final, "done")
+        self.assertEqual(recorded.prompt_tokens, 3)
+        self.assertEqual(recorded.completion_tokens, 4)
+        self.assertNotEqual(recorded.prompt_tokens, 99)
+        self.assertEqual(recorded.steps[0].usage, Usage(3, 4))
+
+    def test_absent_or_bad_usage_still_finishes_with_null_tokens(self) -> None:
+        cases: dict[str, dict[str, object]] = {
+            "absent": {},
+            "null": {"usage": None},
+            "string": {"usage": "3"},
+            "list": {"usage": []},
+            "bool": {"usage": {"prompt_tokens": True, "completion_tokens": 4}},
+            "both bool": {"usage": {"prompt_tokens": False, "completion_tokens": True}},
+            "float": {"usage": {"prompt_tokens": 1.5, "completion_tokens": 4}},
+            "text": {"usage": {"prompt_tokens": "3", "completion_tokens": 4}},
+            "negative": {"usage": {"prompt_tokens": -1, "completion_tokens": 4}},
+            "missing prompt": {"usage": {"completion_tokens": 4}},
+            "missing completion": {"usage": {"prompt_tokens": 3}},
+        }
+        for name, extra in cases.items():
+            with self.subTest(name=name):
+                payload = {"choices": [{"message": {"content": "done"}}]}
+                payload.update(extra)
+                result, recorded = _record_usage(payload)
+                self.assertEqual(result.status, "finished")
+                self.assertEqual(result.final, "done")
+                self.assertIsNone(recorded.prompt_tokens)
+                self.assertIsNone(recorded.completion_tokens)
+                self.assertIsNone(recorded.steps[0].usage)
+
     def test_empty_endpoint_fields_raise(self) -> None:
         with self.assertRaises(ValueError):
             LlamaCpp("", "m")
@@ -368,6 +407,32 @@ def _read_http(conn: socket.socket) -> None:
         if not chunk:
             return
         rest += chunk
+
+
+def _record_usage(payload: dict[str, object]) -> tuple[RunResult, RecordedRun]:
+    with tempfile.TemporaryDirectory() as raw:
+        root = Path(raw)
+        path = root / "history.sqlite"
+        transport = _Queue([(200, json.dumps(payload).encode())])
+        model = ChatModel(LlamaCpp("http://127.0.0.1:9", "m"), transport)
+        history = History(path)
+        try:
+            result = run(
+                model,
+                Boundary.create(root),
+                "task",
+                history=history,
+                model_name="m",
+                source="llama",
+            )
+        finally:
+            history.close()
+        recorded = History(path)
+        try:
+            found = recorded.runs()
+        finally:
+            recorded.close()
+        return result, found[0]
 
 
 def _response(content: str | None, calls: list[dict[str, object]] | None) -> bytes:
