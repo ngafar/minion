@@ -711,6 +711,107 @@ class LoopTests(unittest.TestCase):
             self.assertEqual(result.status, "finished")
             self.assertEqual(_tool(result.messages, "history"), "error history\ninvalid event payload")
 
+    def test_history_list_is_the_ten_most_recent_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            history = History(root / "history.sqlite")
+            try:
+                for index in range(12):
+                    run_id = history.start(f"task-{index}", "m", "script")
+                    history.finish(run_id, "finished", "ok", 1)
+                result = run(
+                    Script(
+                        [
+                            ModelTurn("", (HistoryRead(""),)),
+                            ModelTurn("done", ()),
+                        ]
+                    ),
+                    Boundary.create(root),
+                    "page",
+                    history=history,
+                    source="script",
+                )
+            finally:
+                history.close()
+            listed = json.loads(_tool(result.messages, "history").split("\n", 1)[1])
+            self.assertEqual(
+                [item["task"] for item in listed["runs"]],
+                [f"task-{index}" for index in range(3, 12)] + ["page"],
+            )
+            for item in listed["runs"]:
+                self.assertNotIn("steps", item)
+
+    def test_corrupt_run_does_not_block_another(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            path = root / "history.sqlite"
+            history = History(path)
+            try:
+                first = history.start("old", "m", "script")
+                history.finish(first, "finished", "old-done", 1)
+                second = history.start("new", "m", "script")
+                history.finish(second, "finished", "new-done", 1)
+            finally:
+                history.close()
+            with sqlite3.connect(path) as conn:
+                conn.execute(
+                    "UPDATE events SET payload = ? WHERE run_id = ? AND kind = 'run_started'",
+                    ("[]", first),
+                )
+            history = History(path)
+            try:
+                result = run(
+                    Script(
+                        [
+                            ModelTurn("", (HistoryRead(second),)),
+                            ModelTurn("done", ()),
+                        ]
+                    ),
+                    Boundary.create(root),
+                    "fetch new",
+                    history=history,
+                    source="script",
+                )
+            finally:
+                history.close()
+            self.assertEqual(result.status, "finished")
+            tool = _tool(result.messages, "history")
+            self.assertTrue(tool.startswith("ok history\n"), tool)
+            detail = json.loads(tool.split("\n", 1)[1])
+            self.assertEqual(detail["run_id"], second)
+            self.assertEqual(detail["task"], "new")
+            self.assertEqual(detail["status"], "finished")
+
+    def test_null_source_path_is_a_tool_error_and_the_run_finishes(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            history = History(root / "history.sqlite")
+            try:
+                result = run(
+                    Script(
+                        [
+                            ModelTurn("", (Source("file\x00name"), Read("file\x00name"))),
+                            ModelTurn("continued", ()),
+                        ]
+                    ),
+                    Boundary.create(root),
+                    "null",
+                    history=history,
+                    source="script",
+                )
+                self.assertEqual(result.status, "finished")
+                self.assertEqual(result.final, "continued")
+                tools = [message.content for message in result.messages if message.role == "tool"]
+                self.assertTrue(tools[0].startswith("error source"))
+                self.assertTrue(tools[1].startswith("error read"))
+            finally:
+                history.close()
+            recorded = History(root / "history.sqlite")
+            try:
+                self.assertEqual(recorded.runs()[-1].status, "finished")
+            finally:
+                recorded.close()
+
     def test_unknown_call_raises(self) -> None:
         class Odd:
             def complete(self, _messages: tuple[object, ...]) -> ModelTurn:
