@@ -5,7 +5,10 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from minion import main
@@ -148,6 +151,117 @@ class CliTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertEqual(target.read_text(), "n=1")
 
+    def test_llama_cli_applies_an_edit_and_sends_the_model(self) -> None:
+        with tempfile.TemporaryDirectory() as raw, _chat_server(_edit_then_text("done")) as (url, server):
+            root = Path(raw)
+            target = root / "a.txt"
+            target.write_text("one")
+            previous = os.environ.pop("MINION_API_KEY", None)
+            try:
+                code, stdout, stderr = _run(
+                    main,
+                    ["--root", str(root), "--llama", url, "--model", "llama-model", "edit the file"],
+                )
+            finally:
+                if previous is not None:
+                    os.environ["MINION_API_KEY"] = previous
+            self.assertEqual(code, 0, stderr)
+            self.assertEqual(stdout.strip(), "done")
+            self.assertEqual(target.read_text(), "two")
+            self.assertEqual(len(server.requests), 2)
+            for path, headers, body in server.requests:
+                payload = json.loads(body)
+                self.assertEqual(path, "/v1/chat/completions")
+                self.assertEqual(payload["model"], "llama-model")
+                self.assertIsNone(_header(headers, "authorization"))
+                self.assertEqual(_header(headers, "content-type"), "application/json")
+                self.assertEqual(_header(headers, "accept"), "application/json")
+
+    def test_frontier_cli_sends_the_key_and_skips_the_socket_without_it(self) -> None:
+        with tempfile.TemporaryDirectory() as raw, _chat_server(_edit_then_text("done")) as (url, server):
+            root = Path(raw)
+            target = root / "a.txt"
+            target.write_text("one")
+            previous = os.environ.pop("MINION_API_KEY", None)
+            try:
+                code, stdout, stderr = _run(
+                    main,
+                    ["--root", str(root), "--frontier", url, "--model", "frontier-model", "edit the file"],
+                )
+                self.assertEqual(code, 2)
+                self.assertEqual(server.requests, [])
+                self.assertEqual(target.read_text(), "one")
+                self.assertNotIn("frontier-key", stdout)
+                self.assertNotIn("frontier-key", stderr)
+
+                os.environ["MINION_API_KEY"] = "frontier-key"
+                code, stdout, stderr = _run(
+                    main,
+                    ["--root", str(root), "--frontier", url, "--model", "frontier-model", "edit the file"],
+                )
+                self.assertEqual(code, 0, stderr)
+                self.assertEqual(stdout.strip(), "done")
+                self.assertNotIn("frontier-key", stdout)
+                self.assertNotIn("frontier-key", stderr)
+                self.assertEqual(target.read_text(), "two")
+                self.assertEqual(len(server.requests), 2)
+                for path, headers, body in server.requests:
+                    payload = json.loads(body)
+                    self.assertEqual(path, "/v1/chat/completions")
+                    self.assertEqual(payload["model"], "frontier-model")
+                    self.assertEqual(_header(headers, "authorization"), "Bearer frontier-key")
+            finally:
+                if previous is None:
+                    os.environ.pop("MINION_API_KEY", None)
+                else:
+                    os.environ["MINION_API_KEY"] = previous
+
+    def test_conflicting_modes_exit_2_without_a_request(self) -> None:
+        with tempfile.TemporaryDirectory() as raw, _chat_server(_edit_then_text("done")) as (url, server):
+            root = Path(raw)
+            target = root / "a.txt"
+            target.write_text("keep")
+            script = root / "turns.jsonl"
+            script.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "text": "",
+                                "calls": [{"tool": "edit", "path": "a.txt", "old": "keep", "new": "changed"}],
+                            }
+                        ),
+                        json.dumps({"text": "done", "calls": []}),
+                    ]
+                )
+            )
+            previous = os.environ.get("MINION_API_KEY")
+            os.environ["MINION_API_KEY"] = "frontier-key"
+            cases = [
+                ["--root", str(root), "--script", str(script), "--llama", url, "--model", "name", "task"],
+                ["--root", str(root), "--script", str(script), "--frontier", url, "--model", "name", "task"],
+                ["--root", str(root), "--llama", url, "task"],
+                ["--root", str(root), "--llama", url, "--model", "", "task"],
+                ["--root", str(root), "--script", str(script), "--model", "name", "task"],
+                ["--root", str(root), "--llama", url, "--frontier", url, "--model", "name", "task"],
+                ["--root", str(root), "task"],
+            ]
+            try:
+                for argv in cases:
+                    with self.subTest(argv=argv):
+                        before = len(server.requests)
+                        code, stdout, stderr = _run(main, argv)
+                        self.assertEqual(code, 2)
+                        self.assertEqual(len(server.requests), before)
+                        self.assertEqual(target.read_text(), "keep")
+                        self.assertNotIn("frontier-key", stdout)
+                        self.assertNotIn("frontier-key", stderr)
+            finally:
+                if previous is None:
+                    os.environ.pop("MINION_API_KEY", None)
+                else:
+                    os.environ["MINION_API_KEY"] = previous
+
 
 def _run(entry: object, argv: list[str]) -> tuple[int, str, str]:
     from io import StringIO
@@ -158,3 +272,75 @@ def _run(entry: object, argv: list[str]) -> tuple[int, str, str]:
     with redirect_stdout(stdout), redirect_stderr(stderr):
         code = entry(argv)
     return code, stdout.getvalue(), stderr.getvalue()
+
+
+class _Recorder(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, responses: list[bytes]) -> None:
+        super().__init__(("127.0.0.1", 0), _Handler)
+        self.responses = responses
+        self.requests: list[tuple[str, dict[str, str], bytes]] = []
+
+
+class _Handler(BaseHTTPRequestHandler):
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length)
+        recorder = self.server
+        assert isinstance(recorder, _Recorder)
+        index = len(recorder.requests)
+        recorder.requests.append((self.path, dict(self.headers.items()), raw))
+        body = recorder.responses[index] if index < len(recorder.responses) else b"{}"
+        self.send_response(200 if index < len(recorder.responses) else 500)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+
+@contextmanager
+def _chat_server(responses: list[bytes]):
+    server = _Recorder(responses)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    try:
+        yield f"http://{host}:{port}", server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def _edit_then_text(final: str) -> list[bytes]:
+    edit = {
+        "choices": [
+            {
+                "message": {
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "edit",
+                                "arguments": {"path": "a.txt", "old": "one", "new": "two"},
+                            },
+                        }
+                    ],
+                }
+            }
+        ]
+    }
+    done = {"choices": [{"message": {"content": final}}]}
+    return [json.dumps(edit).encode(), json.dumps(done).encode()]
+
+
+def _header(headers: dict[str, str], name: str) -> str | None:
+    for key, value in headers.items():
+        if key.lower() == name:
+            return value
+    return None
