@@ -242,7 +242,7 @@ def _capture(proc: subprocess.Popen[bytes], timeout: float) -> tuple[int, bytes,
             if len(data) > max(room, 0):
                 truncated = True
     try:
-        code = proc.wait(timeout=2)
+        code, timed_out = _wait_for_exit(proc, deadline, timed_out)
     finally:
         for pipe in (proc.stdout, proc.stderr):
             if pipe is not None:
@@ -250,6 +250,32 @@ def _capture(proc: subprocess.Popen[bytes], timeout: float) -> tuple[int, bytes,
     if timed_out:
         code = 124
     return code if code is not None else 1, bytes(kept), truncated, timed_out
+
+
+def _wait_for_exit(proc: subprocess.Popen[bytes], deadline: float, timed_out: bool) -> tuple[int, bool]:
+    if not timed_out:
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            try:
+                code = proc.wait(timeout=remaining)
+                return (code if code is not None else 1), False
+            except subprocess.TimeoutExpired:
+                pass
+        _kill_group(proc.pid)
+        timed_out = True
+    return _reap(proc), True
+
+
+def _reap(proc: subprocess.Popen[bytes]) -> int:
+    try:
+        code = proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        _kill_group(proc.pid)
+        try:
+            code = proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            return 1
+    return code if code is not None else 1
 
 
 def _kill_group(pid: int) -> None:

@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import os
+import stat
+import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
 from minion.boundary import Boundary
 from minion.loop import Edit, Exec, Message, ModelStopped, ModelTurn, Read, run
+from minion.sandbox import _capture
 
 
 class Script:
@@ -439,6 +443,56 @@ class LoopTests(unittest.TestCase):
             result = run(Stop(), Boundary.create(root), "stop")
             self.assertEqual(result.status, "incomplete")
             self.assertIn("terminal", result.final)
+
+    def test_failed_replacement_keeps_the_original_bytes_and_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            target = root / "a.txt"
+            target.write_bytes(b"hello")
+            target.chmod(0o640)
+            result = run(
+                Script(
+                    [
+                        ModelTurn("", (Edit("a.txt", "hello", "world"), Edit("a.txt", "world", "\ud800"))),
+                        ModelTurn("done", ()),
+                    ]
+                ),
+                Boundary.create(root),
+                "replace",
+            )
+            self.assertEqual(result.status, "finished")
+            self.assertEqual(result.final, "done")
+            self.assertEqual(target.read_bytes(), b"world")
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o640)
+            self.assertEqual(list(root.glob(".minion.*")), [])
+            edits = [message.content for message in result.messages if message.role == "tool" and " edit" in message.content.split("\n", 1)[0]]
+            self.assertEqual(edits[0], "ok edit\nreplaced 1")
+            self.assertTrue(edits[1].startswith("error edit"))
+
+    def test_capture_kills_a_quiet_command_at_the_deadline(self) -> None:
+        proc = subprocess.Popen(
+            ["bash", "-c", "exec >/dev/null 2>&1; sleep 0.4"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        started = time.monotonic()
+        code, _output, _truncated, timed_out = _capture(proc, 0.05)
+        elapsed = time.monotonic() - started
+        self.assertTrue(timed_out)
+        self.assertEqual(code, 124)
+        self.assertLess(elapsed, 0.3)
+
+    def test_capture_lets_a_quiet_command_finish_inside_the_deadline(self) -> None:
+        proc = subprocess.Popen(
+            ["bash", "-c", "exec >/dev/null 2>&1; sleep 2.2; exit 7"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        code, _output, _truncated, timed_out = _capture(proc, 5)
+        self.assertFalse(timed_out)
+        self.assertEqual(code, 7)
 
     def test_timeout_kills_the_command(self) -> None:
         with tempfile.TemporaryDirectory() as raw:

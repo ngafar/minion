@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import os
+import stat
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -129,8 +132,31 @@ def _edit(boundary: Boundary, call: Edit) -> str:
     count = text.count(call.old)
     if count != 1:
         raise BoundaryError(f"old string occurs {count} times")
-    path.write_text(text.replace(call.old, call.new, 1), encoding="utf-8", newline="")
+    _write_text(path, text.replace(call.old, call.new, 1))
     return "replaced 1"
+
+
+def _write_text(path: Path, text: str) -> None:
+    mode = stat.S_IMODE(path.stat().st_mode)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".minion.")
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+        dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except UnicodeEncodeError as exc:
+        raise BoundaryError("replacement is not text") from exc
+    finally:
+        if tmp.exists():
+            tmp.unlink()
 
 
 def _read_text(path: Path) -> str:
