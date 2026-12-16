@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import json
 import urllib.error
 import urllib.request
@@ -54,6 +55,15 @@ def _present(value: str, label: str) -> None:
         raise ValueError(f"{label} is empty")
 
 
+def _header_safe(value: str, label: str) -> None:
+    try:
+        raw = value.encode("latin-1")
+    except UnicodeEncodeError:
+        raise ValueError(f"{label} is not a valid header value") from None
+    if any(byte < 32 or byte == 127 for byte in raw):
+        raise ValueError(f"{label} is not a valid header value")
+
+
 @dataclass(frozen=True)
 class LlamaCpp:
     base_url: str
@@ -74,6 +84,7 @@ class Frontier:
         _present(self.base_url, "base_url")
         _present(self.model, "model")
         _present(self.api_key, "api_key")
+        _header_safe(self.api_key, "api_key")
 
 
 class Transport(Protocol):
@@ -120,8 +131,8 @@ class ChatModel:
         url = f"{endpoint.base_url.rstrip('/')}/v1/chat/completions"
         try:
             status, payload = self._transport.post(url, headers, body, self._timeout)
-        except OSError:
-            raise ModelError("request failed")
+        except (OSError, http.client.HTTPException, ValueError):
+            raise ModelError("request failed") from None
         if status < 200 or status > 299:
             raise ModelError(f"HTTP {status}")
         try:
@@ -191,7 +202,19 @@ def _turn(payload: object) -> ModelTurn:
     message = first.get("message")
     if not isinstance(message, dict):
         raise ModelError("response has no choices")
+    _check_stop(first, message)
     return ModelTurn(_text(message), _calls(message))
+
+
+def _check_stop(choice: Mapping[str, object], message: Mapping[str, object]) -> None:
+    reason = choice.get("finish_reason")
+    if reason == "length":
+        raise ModelError("model response was cut short")
+    if reason == "content_filter":
+        raise ModelError("model response was filtered")
+    refusal = message.get("refusal")
+    if isinstance(refusal, str) and refusal != "":
+        raise ModelError("model refused the turn")
 
 
 def _text(message: Mapping[str, object]) -> str:
