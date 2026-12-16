@@ -162,6 +162,7 @@ def _parse_turn(payload: object) -> ModelTurn:
 
 
 def _parse_call(item: object) -> Read | Edit | Exec | Source | HistoryRead:
+    from minion.history import PAGE_DEFAULT
     from minion.loop import Edit, Exec, HistoryRead, Read, Source
 
     if not isinstance(item, dict):
@@ -177,6 +178,8 @@ def _parse_call(item: object) -> Read | Edit | Exec | Source | HistoryRead:
         return Source(item["path"])
     if tool == "history":
         run_id = item.get("run_id", "")
-        if isinstance(run_id, str):
-            return HistoryRead(run_id)
+        limit = item.get("limit", PAGE_DEFAULT)
+        offset = item.get("offset", 0)
+        if isinstance(run_id, str) and type(limit) is int and type(offset) is int:
+            return HistoryRead(run_id, limit, offset)
     raise ValueError(f"unknown tool {tool}")

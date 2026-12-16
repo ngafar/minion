@@ -63,6 +63,9 @@ class RecordedRun:
 
 _SOURCES = ("script", "llama", "frontier")
 _STATUSES = ("finished", "incomplete", "max_steps")
+PAGE_DEFAULT = 10
+PAGE_MAX = 50
+TEXT_CAP = 4096
 
 _CREATE = """
 CREATE TABLE IF NOT EXISTS events (
@@ -160,6 +163,77 @@ class History:
                 order.append(run_id)
             grouped[run_id].append((kind, parsed))
         return tuple(_recorded(run_id, grouped[run_id]) for run_id in order)
+
+    def page_json(self, limit: int, offset: int) -> str:
+        return _dump({"runs": self.summaries(limit, offset)})
+
+    def run_json(self, run_id: str, limit: int, offset: int) -> str:
+        _check_page(limit, offset)
+        return _dump(render_run(self.recorded_one(run_id), limit, offset))
+
+    def summaries(self, limit: int, offset: int) -> list[dict[str, object]]:
+        _check_page(limit, offset)
+        rows = self._conn.execute(
+            """
+            SELECT run_id FROM (
+                SELECT run_id, MIN(id) AS start_id
+                FROM events
+                GROUP BY run_id
+            )
+            ORDER BY start_id DESC
+            LIMIT ? OFFSET ?
+            """,
+            (limit, offset),
+        ).fetchall()
+        ids = [row[0] for row in reversed(rows) if isinstance(row[0], str)]
+        if not ids:
+            return []
+        placeholders = ",".join("?" for _ in ids)
+        loaded = self._conn.execute(
+            f"""
+            SELECT run_id, kind, payload FROM events
+            WHERE run_id IN ({placeholders})
+              AND kind IN ('run_started', 'run_finished')
+            ORDER BY id
+            """,
+            ids,
+        ).fetchall()
+        grouped: dict[str, list[tuple[str, dict[str, object]]]] = {run_id: [] for run_id in ids}
+        failed: set[str] = set()
+        for run_id, kind, payload in loaded:
+            if not isinstance(run_id, str) or run_id not in grouped or run_id in failed:
+                continue
+            if not isinstance(kind, str) or not isinstance(payload, str):
+                failed.add(run_id)
+                continue
+            try:
+                grouped[run_id].append((kind, _object(payload)))
+            except ValueError:
+                failed.add(run_id)
+        items: list[dict[str, object]] = []
+        for run_id in ids:
+            if run_id in failed:
+                items.append({"run_id": run_id, "error": "invalid event payload"})
+                continue
+            try:
+                items.append(_summary(_recorded(run_id, grouped[run_id])))
+            except ValueError:
+                items.append({"run_id": run_id, "error": "invalid event payload"})
+        return items
+
+    def recorded_one(self, run_id: str) -> RecordedRun:
+        rows = self._conn.execute(
+            "SELECT kind, payload FROM events WHERE run_id = ? ORDER BY seq",
+            (run_id,),
+        ).fetchall()
+        if not rows:
+            raise ValueError("unknown run")
+        events: list[tuple[str, dict[str, object]]] = []
+        for kind, payload in rows:
+            if not isinstance(kind, str) or not isinstance(payload, str):
+                raise ValueError("invalid event payload")
+            events.append((kind, _object(payload)))
+        return _recorded(run_id, events)
 
     def close(self) -> None:
         self._conn.close()
@@ -367,21 +441,54 @@ def _maybe_int(payload: dict[str, object], key: str) -> int | None:
     return value
 
 
-def render_history(runs: tuple[RecordedRun, ...], run_id: str) -> str:
+def render_history(
+    runs: tuple[RecordedRun, ...],
+    run_id: str,
+    limit: int = PAGE_DEFAULT,
+    offset: int = 0,
+) -> str:
+    _check_page(limit, offset)
     if run_id == "":
         payload: object = {"runs": [_summary(run) for run in runs]}
     else:
         chosen = next((run for run in runs if run.run_id == run_id), None)
         if chosen is None:
             raise ValueError("unknown run")
-        payload = {**_summary(chosen), "steps": [_render_step(step) for step in chosen.steps]}
+        payload = render_run(chosen, limit, offset)
+    return _dump(payload)
+
+
+def render_run(run: RecordedRun, limit: int, offset: int) -> dict[str, object]:
+    _check_page(limit, offset)
+    body = _summary(run)
+    body["steps"] = [_render_step(step) for step in run.steps[offset : offset + limit]]
+    body["step_offset"] = offset
+    body["step_count"] = len(run.steps)
+    return body
+
+
+def _check_page(limit: int, offset: int) -> None:
+    if type(limit) is not int or limit < 1 or limit > PAGE_MAX:
+        raise ValueError(f"limit must be from 1 to {PAGE_MAX}")
+    if type(offset) is not int or offset < 0:
+        raise ValueError("offset must be at least 0")
+
+
+def _clip(value: str) -> tuple[str, bool]:
+    if len(value) <= TEXT_CAP:
+        return value, False
+    return value[:TEXT_CAP], True
+
+
+def _dump(payload: object) -> str:
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
 def _summary(run: RecordedRun) -> dict[str, object]:
-    return {
+    task, cut = _clip(run.task)
+    body: dict[str, object] = {
         "run_id": run.run_id,
-        "task": run.task,
+        "task": task,
         "model": run.model,
         "source": run.source,
         "status": run.status,
@@ -390,24 +497,43 @@ def _summary(run: RecordedRun) -> dict[str, object]:
         "completion_tokens": run.completion_tokens,
         "cached_tokens": run.cached_tokens,
     }
+    if cut:
+        body["truncated"] = True
+    return body
 
 
 def _render_step(step: Step) -> dict[str, object]:
     if isinstance(step, ModelStep):
-        return {
+        text, cut = _clip(step.text)
+        calls = []
+        for call in step.calls:
+            args = []
+            for key, value in call.args:
+                short, arg_cut = _clip(value)
+                cut = cut or arg_cut
+                args.append([key, short])
+            calls.append({"tool": call.tool, "args": args})
+        body: dict[str, object] = {
             "kind": "model",
             "latency_ms": step.latency_ms,
-            "text": step.text,
+            "text": text,
             **_token_fields(step.usage),
-            "calls": [{"tool": call.tool, "args": call.args} for call in step.calls],
+            "calls": calls,
         }
+        if cut:
+            body["truncated"] = True
+        return body
     if isinstance(step, ToolStep):
         return {"kind": "tool", "tool": step.tool, "ok": step.ok, "latency_ms": step.latency_ms}
     if isinstance(step, ModelFailure):
-        return {
+        error, cut = _clip(step.error)
+        body = {
             "kind": "model_failed",
             "latency_ms": step.latency_ms,
-            "error": step.error,
+            "error": error,
             **_token_fields(step.usage),
         }
+        if cut:
+            body["truncated"] = True
+        return body
     raise TypeError(type(step).__name__)

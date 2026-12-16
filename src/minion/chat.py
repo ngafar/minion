@@ -7,7 +7,7 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Mapping, Protocol
 
-from minion.history import Usage
+from minion.history import PAGE_DEFAULT, Usage
 from minion.loop import Call, Edit, Exec, HistoryRead, Message, ModelError, ModelTurn, Read, Source
 
 _TOOLS = [
@@ -65,7 +65,11 @@ _TOOLS = [
             "name": "history",
             "parameters": {
                 "type": "object",
-                "properties": {"run_id": {"type": "string"}},
+                "properties": {
+                    "run_id": {"type": "string"},
+                    "limit": {"type": "integer"},
+                    "offset": {"type": "integer"},
+                },
                 "required": [],
             },
         },
@@ -205,7 +209,7 @@ def _history(messages: tuple[Message, ...]) -> list[dict[str, object]]:
     return encoded
 
 
-def _function(call: Call) -> tuple[str, dict[str, str]]:
+def _function(call: Call) -> tuple[str, dict[str, object]]:
     if isinstance(call, Read):
         return "read", {"path": call.path}
     if isinstance(call, Edit):
@@ -215,7 +219,7 @@ def _function(call: Call) -> tuple[str, dict[str, str]]:
     if isinstance(call, Source):
         return "source", {"path": call.path}
     if isinstance(call, HistoryRead):
-        return "history", {"run_id": call.run_id}
+        return "history", {"run_id": call.run_id, "limit": call.limit, "offset": call.offset}
     raise TypeError(type(call).__name__)
 
 
@@ -308,11 +312,11 @@ def _call(item: object) -> Call:
     if name == "source" and isinstance(arguments.get("path"), str):
         return Source(arguments["path"])
     if name == "history":
-        if "run_id" not in arguments:
-            return HistoryRead("")
-        run_id = arguments.get("run_id")
-        if isinstance(run_id, str):
-            return HistoryRead(run_id)
+        run_id = arguments.get("run_id", "")
+        limit = arguments.get("limit", PAGE_DEFAULT)
+        offset = arguments.get("offset", 0)
+        if isinstance(run_id, str) and type(limit) is int and type(offset) is int:
+            return HistoryRead(run_id, limit, offset)
     raise ModelError("invalid tool call")
 
 

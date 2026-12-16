@@ -15,10 +15,13 @@ def _runtime_dir() -> Path:
 
 
 def resolve_package_read(raw: str, root: Path | None = None) -> Path:
-    base = _runtime_dir() if root is None else root.resolve()
-    candidate = Path(raw)
-    full = candidate if candidate.is_absolute() else base / candidate
-    resolved = full.resolve(strict=False)
+    try:
+        base = _runtime_dir() if root is None else root.resolve()
+        candidate = Path(raw)
+        full = candidate if candidate.is_absolute() else base / candidate
+        resolved = full.resolve(strict=False)
+    except ValueError as exc:
+        raise BoundaryError(str(exc)) from exc
     if not resolved.is_relative_to(base):
         raise BoundaryError(f"{raw} is outside the package")
     return resolved
@@ -74,9 +77,12 @@ class Boundary:
                     raise BoundaryError(f"refusing exec, hard link at {path}")
 
     def _resolve_inside(self, raw: str) -> Path:
-        candidate = Path(raw)
-        full = candidate if candidate.is_absolute() else self.root / candidate
-        resolved = full.resolve(strict=False)
+        try:
+            candidate = Path(raw)
+            full = candidate if candidate.is_absolute() else self.root / candidate
+            resolved = full.resolve(strict=False)
+        except ValueError as exc:
+            raise BoundaryError(str(exc)) from exc
         if not resolved.is_relative_to(self.root):
             raise BoundaryError(f"{raw} is outside the workspace")
         return resolved

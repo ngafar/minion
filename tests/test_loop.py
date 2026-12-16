@@ -653,9 +653,9 @@ class LoopTests(unittest.TestCase):
                 self.assertEqual(
                     current.steps[0].calls,
                     (
-                        CallRecord("history", (("run_id", ""),)),
-                        CallRecord("history", (("run_id", prior),)),
-                        CallRecord("history", (("run_id", "missing"),)),
+                        CallRecord("history", (("run_id", ""), ("limit", "10"), ("offset", "0"))),
+                        CallRecord("history", (("run_id", prior), ("limit", "10"), ("offset", "0"))),
+                        CallRecord("history", (("run_id", "missing"), ("limit", "10"), ("offset", "0"))),
                     ),
                 )
                 recorded_tools = [step for step in current.steps if isinstance(step, ToolStep)]
@@ -686,30 +686,46 @@ class LoopTests(unittest.TestCase):
             path = root / "history.sqlite"
             setup = History(path)
             try:
-                setup.start("prior", "m", "script")
+                prior = setup.start("prior", "m", "script")
+                setup.model_turn(prior, 1, None, "secret-step", ())
+                setup.finish(prior, "finished", "prior-done", 1)
+                healthy = setup.start("healthy", "m", "script")
+                setup.finish(healthy, "finished", "healthy-done", 1)
             finally:
                 setup.close()
             with sqlite3.connect(path) as conn:
-                conn.execute("UPDATE events SET payload = ? WHERE kind = 'run_started'", ("[]",))
-            conn.close()
+                conn.execute(
+                    "UPDATE events SET payload = ? WHERE run_id = ? AND kind = 'model_turn'",
+                    ("[]", prior),
+                )
             history = History(path)
             try:
                 result = run(
                     Script(
                         [
-                            ModelTurn("", (HistoryRead(""),)),
+                            ModelTurn("", (HistoryRead(""), HistoryRead(prior), HistoryRead(healthy))),
                             ModelTurn("done", ()),
                         ]
                     ),
                     Boundary.create(root),
                     "task",
                     history=history,
+                    model_name="m",
                     source="script",
                 )
             finally:
                 history.close()
             self.assertEqual(result.status, "finished")
-            self.assertEqual(_tool(result.messages, "history"), "error history\ninvalid event payload")
+            tools = [message.content for message in result.messages if message.role == "tool"]
+            listed = json.loads(tools[0].split("\n", 1)[1])
+            by_id = {item["run_id"]: item for item in listed["runs"]}
+            self.assertNotIn("error", by_id[prior])
+            self.assertNotIn("secret-step", tools[0])
+            self.assertEqual(by_id[healthy]["task"], "healthy")
+            self.assertEqual(tools[1], "error history\ninvalid event payload")
+            healthy_detail = json.loads(tools[2].split("\n", 1)[1])
+            self.assertEqual(healthy_detail["run_id"], healthy)
+            self.assertEqual(healthy_detail["task"], "healthy")
 
     def test_history_list_is_the_ten_most_recent_runs(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -763,7 +779,7 @@ class LoopTests(unittest.TestCase):
                 result = run(
                     Script(
                         [
-                            ModelTurn("", (HistoryRead(second),)),
+                            ModelTurn("", (HistoryRead(""), HistoryRead(second))),
                             ModelTurn("done", ()),
                         ]
                     ),
@@ -775,12 +791,74 @@ class LoopTests(unittest.TestCase):
             finally:
                 history.close()
             self.assertEqual(result.status, "finished")
-            tool = _tool(result.messages, "history")
-            self.assertTrue(tool.startswith("ok history\n"), tool)
-            detail = json.loads(tool.split("\n", 1)[1])
+            tools = [message.content for message in result.messages if message.role == "tool"]
+            listed = json.loads(tools[0].split("\n", 1)[1])
+            by_id = {item["run_id"]: item for item in listed["runs"]}
+            self.assertEqual(by_id[first]["error"], "invalid event payload")
+            self.assertEqual(by_id[second]["task"], "new")
+            self.assertNotIn("error", by_id[second])
+            detail = json.loads(tools[1].split("\n", 1)[1])
             self.assertEqual(detail["run_id"], second)
             self.assertEqual(detail["task"], "new")
             self.assertEqual(detail["status"], "finished")
+
+    def test_history_limit_offset_steps_and_clipped_text(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            history = History(root / "history.sqlite")
+            try:
+                for index in range(12):
+                    run_id = history.start(f"task-{index}", "m", "script")
+                    history.finish(run_id, "finished", "ok", 1)
+                long = "x" * 5000
+                clipped = history.start(long, "m", "script")
+                history.model_turn(clipped, 1, Usage(1, 0, None), long, (CallRecord("read", (("path", long),)),))
+                for index in range(12):
+                    history.tool_result(clipped, "read", True, index)
+                history.finish(clipped, "finished", "ok", 1)
+                result = run(
+                    Script(
+                        [
+                            ModelTurn(
+                                "",
+                                (
+                                    HistoryRead("", 2, 10),
+                                    HistoryRead("", 51, 0),
+                                    HistoryRead("", 10, -1),
+                                    HistoryRead(clipped),
+                                    HistoryRead(clipped, 10, 10),
+                                ),
+                            ),
+                            ModelTurn("done", ()),
+                        ]
+                    ),
+                    Boundary.create(root),
+                    "page",
+                    history=history,
+                    source="script",
+                )
+                stored = next(item for item in history.runs() if item.run_id == clipped)
+            finally:
+                history.close()
+            tools = [message.content for message in result.messages if message.role == "tool"]
+            older = json.loads(tools[0].split("\n", 1)[1])
+            self.assertEqual([item["task"] for item in older["runs"]], ["task-2", "task-3"])
+            self.assertEqual(tools[1], "error history\nlimit must be from 1 to 50")
+            self.assertEqual(tools[2], "error history\noffset must be at least 0")
+            detail = json.loads(tools[3].split("\n", 1)[1])
+            self.assertEqual(detail["step_offset"], 0)
+            self.assertEqual(detail["step_count"], 13)
+            self.assertEqual(len(detail["steps"]), 10)
+            self.assertEqual(detail["task"], "x" * 4096)
+            self.assertTrue(detail["truncated"])
+            self.assertEqual(detail["steps"][0]["text"], "x" * 4096)
+            self.assertTrue(detail["steps"][0]["truncated"])
+            self.assertNotIn("x" * 4097, tools[3])
+            later = json.loads(tools[4].split("\n", 1)[1])
+            self.assertEqual(later["step_offset"], 10)
+            self.assertEqual(len(later["steps"]), 3)
+            self.assertEqual(stored.task, long)
+            self.assertEqual(stored.steps[0].text, long)
 
     def test_null_source_path_is_a_tool_error_and_the_run_finishes(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -835,7 +913,9 @@ _PROMPT = (
     "edit replaces one exact occurrence of old with new in a file. "
     "exec runs a shell command in the workspace. "
     "source reads a path inside the minion package. A directory lists its names. "
-    "history reads this run log. Pass run_id to include that run's steps. "
+    "history reads this run log. With no run_id it lists the 10 most recent runs. "
+    "limit and offset page that list, and limit is at most 50. "
+    "Pass run_id for that run's steps, paged by the same limit and offset. "
     "Paths outside the workspace and protected paths cannot be written. "
     "source and history do not write. "
     "When the task is done, reply with no tool call."

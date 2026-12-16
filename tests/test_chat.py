@@ -188,9 +188,22 @@ class ChatTests(unittest.TestCase):
         self.assertEqual(replayed[0]["function"]["name"], "source")
         self.assertEqual(json.loads(replayed[0]["function"]["arguments"]), {"path": "loop.py"})
         self.assertEqual(replayed[1]["function"]["name"], "history")
-        self.assertEqual(json.loads(replayed[1]["function"]["arguments"]), {"run_id": "abc"})
+        self.assertEqual(
+            json.loads(replayed[1]["function"]["arguments"]),
+            {"run_id": "abc", "limit": 10, "offset": 0},
+        )
         self.assertEqual(replayed[2]["function"]["name"], "history")
-        self.assertEqual(json.loads(replayed[2]["function"]["arguments"]), {"run_id": ""})
+        self.assertEqual(
+            json.loads(replayed[2]["function"]["arguments"]),
+            {"run_id": "", "limit": 10, "offset": 0},
+        )
+
+    def test_boolean_history_limit_is_invalid(self) -> None:
+        body = _response(None, [{"name": "history", "arguments": json.dumps({"limit": True})}])
+        model = ChatModel(LlamaCpp("http://127.0.0.1:9", "m"), _Queue([(200, body)]))
+        with self.assertRaises(ModelError) as caught:
+            model.complete((Message("user", "task"),))
+        self.assertEqual(str(caught.exception), "invalid tool call")
 
     def test_non_string_history_run_id_is_invalid(self) -> None:
         body = _response(None, [{"name": "history", "arguments": json.dumps({"run_id": 1})}])
@@ -615,6 +628,9 @@ def _assert_tools(test: unittest.TestCase, payload: dict[str, object]) -> None:
     test.assertEqual(parameters["read"]["properties"]["path"]["type"], "string")
     test.assertEqual(parameters["edit"]["required"], ["path", "old", "new"])
     test.assertEqual(parameters["exec"]["required"], ["command"])
+    test.assertEqual(parameters["history"]["required"], [])
+    test.assertEqual(parameters["history"]["properties"]["limit"]["type"], "integer")
+    test.assertEqual(parameters["history"]["properties"]["offset"]["type"], "integer")
     test.assertEqual(parameters["exec"]["properties"]["command"]["type"], "string")
     for field in parameters["edit"]["properties"].values():
         test.assertEqual(field["type"], "string")

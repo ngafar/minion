@@ -475,6 +475,8 @@ class RenderHistoryTests(unittest.TestCase):
                         "cached_tokens": None,
                     },
                 ],
+                "step_offset": 0,
+                "step_count": 3,
             },
         )
         with self.assertRaises(ValueError) as caught:

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Protocol
 
 from minion.boundary import Boundary, BoundaryError, resolve_package_read
-from minion.history import CallRecord, History, Usage, render_history
+from minion.history import PAGE_DEFAULT, CallRecord, History, Usage
 from minion.sandbox import run_command
 
 SYSTEM = (
@@ -19,7 +19,9 @@ SYSTEM = (
     "edit replaces one exact occurrence of old with new in a file. "
     "exec runs a shell command in the workspace. "
     "source reads a path inside the minion package. A directory lists its names. "
-    "history reads this run log. Pass run_id to include that run's steps. "
+    "history reads this run log. With no run_id it lists the 10 most recent runs. "
+    "limit and offset page that list, and limit is at most 50. "
+    "Pass run_id for that run's steps, paged by the same limit and offset. "
     "Paths outside the workspace and protected paths cannot be written. "
     "source and history do not write. "
     "When the task is done, reply with no tool call."
@@ -50,7 +52,9 @@ class Source:
 
 @dataclass(frozen=True)
 class HistoryRead:
-    run_id: str
+    run_id: str = ""
+    limit: int = PAGE_DEFAULT
+    offset: int = 0
 
 
 Call = Read | Edit | Exec | Source | HistoryRead
@@ -161,7 +165,10 @@ def _call_record(call: Call) -> CallRecord:
     if isinstance(call, Source):
         return CallRecord("source", (("path", call.path),))
     if isinstance(call, HistoryRead):
-        return CallRecord("history", (("run_id", call.run_id),))
+        return CallRecord(
+            "history",
+            (("run_id", call.run_id), ("limit", str(call.limit)), ("offset", str(call.offset))),
+        )
     raise TypeError(type(call).__name__)
 
 
@@ -218,7 +225,10 @@ def _history_read(history: History | None, call: HistoryRead) -> str:
     if history is None:
         return "error history\nhistory is not recording"
     try:
-        body = render_history(history.runs(), call.run_id)
+        if call.run_id == "":
+            body = history.page_json(call.limit, call.offset)
+        else:
+            body = history.run_json(call.run_id, call.limit, call.offset)
     except ValueError as exc:
         return f"error history\n{exc}"
     return f"ok history\n{body}"

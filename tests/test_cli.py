@@ -75,14 +75,15 @@ class CliTests(unittest.TestCase):
             self.assertIn("unknown tool", stderr)
             self.assertEqual(target.read_text(), "keep")
             numbered = root / "bad-history.jsonl"
-            numbered.write_text(json.dumps({"text": "", "calls": [{"tool": "history", "run_id": 1}]}) + "\n")
-            code, _stdout, stderr = _run(
-                main,
-                ["--root", str(root), "--script", str(numbered), "nope"],
-            )
-            self.assertEqual(code, 2)
-            self.assertIn("unknown tool", stderr)
-            self.assertEqual(target.read_text(), "keep")
+            for payload in ({"tool": "history", "run_id": 1}, {"tool": "history", "limit": True}):
+                numbered.write_text(json.dumps({"text": "", "calls": [payload]}) + "\n")
+                code, _stdout, stderr = _run(
+                    main,
+                    ["--root", str(root), "--script", str(numbered), "nope"],
+                )
+                self.assertEqual(code, 2)
+                self.assertIn("unknown tool", stderr)
+                self.assertEqual(target.read_text(), "keep")
             self.assertFalse((root / ".minion").exists())
 
     def test_console_script_runs_the_same_edit(self) -> None:
