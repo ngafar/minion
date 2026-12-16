@@ -45,7 +45,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.frontier is not None:
         found = os.environ.get("MINION_API_KEY")
         if not found:
-            parser.print_usage(sys.stderr)
+            print("MINION_API_KEY is unset or empty", file=sys.stderr)
             return 2
         api_key = found
     protected: list[Path] = []

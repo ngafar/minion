@@ -191,8 +191,18 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(code, 2)
                 self.assertEqual(server.requests, [])
                 self.assertEqual(target.read_text(), "one")
+                self.assertEqual(stderr.strip(), "MINION_API_KEY is unset or empty")
                 self.assertNotIn("frontier-key", stdout)
                 self.assertNotIn("frontier-key", stderr)
+
+                os.environ["MINION_API_KEY"] = ""
+                code, stdout, stderr = _run(
+                    main,
+                    ["--root", str(root), "--frontier", url, "--model", "frontier-model", "edit the file"],
+                )
+                self.assertEqual(code, 2)
+                self.assertEqual(server.requests, [])
+                self.assertEqual(stderr.strip(), "MINION_API_KEY is unset or empty")
 
                 os.environ["MINION_API_KEY"] = "frontier-key"
                 code, stdout, stderr = _run(
