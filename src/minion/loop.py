@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Protocol
 
 from minion.boundary import Boundary, BoundaryError
@@ -46,6 +47,11 @@ class ModelTurn:
 class Message:
     role: str
     content: str
+    calls: tuple[Call, ...] = ()
+
+
+class ModelStopped(Exception):
+    pass
 
 
 @dataclass(frozen=True)
@@ -70,29 +76,16 @@ def run(
         raise ValueError("max_steps must be at least 1")
     messages = [Message("system", SYSTEM), Message("user", task)]
     for _ in range(max_steps):
-        turn = model.complete(tuple(messages))
-        messages.append(Message("assistant", _assistant(turn)))
+        try:
+            turn = model.complete(tuple(messages))
+        except ModelStopped as exc:
+            return RunResult("incomplete", str(exc), tuple(messages))
+        messages.append(Message("assistant", turn.text, turn.calls))
         if not turn.calls:
             return RunResult("finished", turn.text, tuple(messages))
         for call in turn.calls:
             messages.append(Message("tool", _dispatch(boundary, call, timeout)))
     return RunResult("max_steps", "", tuple(messages))
-
-
-def _assistant(turn: ModelTurn) -> str:
-    lines: list[str] = []
-    if turn.text:
-        lines.append(turn.text)
-    lines.extend(_render(call) for call in turn.calls)
-    return "\n".join(lines)
-
-
-def _render(call: Call) -> str:
-    if isinstance(call, Read):
-        return f"read {call.path}"
-    if isinstance(call, Edit):
-        return f"edit {call.path}"
-    return f"exec {call.command}"
 
 
 def _tool_name(call: Call) -> str:
@@ -123,10 +116,7 @@ def _read(boundary: Boundary, call: Read) -> str:
     path = boundary.resolve_read(call.path)
     if not path.is_file():
         raise BoundaryError(f"{call.path} is not a file")
-    try:
-        return path.read_text(encoding="utf-8")
-    except UnicodeDecodeError as exc:
-        raise BoundaryError(f"{call.path} is not text") from exc
+    return _read_text(path)
 
 
 def _edit(boundary: Boundary, call: Edit) -> str:
@@ -135,9 +125,16 @@ def _edit(boundary: Boundary, call: Edit) -> str:
     path = boundary.resolve_write(call.path)
     if not path.is_file():
         raise BoundaryError(f"{call.path} is not a file")
-    text = path.read_text(encoding="utf-8")
+    text = _read_text(path)
     count = text.count(call.old)
     if count != 1:
         raise BoundaryError(f"old string occurs {count} times")
-    path.write_text(text.replace(call.old, call.new, 1), encoding="utf-8")
+    path.write_text(text.replace(call.old, call.new, 1), encoding="utf-8", newline="")
     return "replaced 1"
+
+
+def _read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", newline="")
+    except UnicodeDecodeError as exc:
+        raise BoundaryError(f"{path} is not text") from exc

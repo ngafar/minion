@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import re
+import select
 import shutil
 import signal
 import subprocess
 import sys
+import time
 from typing import TYPE_CHECKING
 
 from minion.boundary import BoundaryError
@@ -35,24 +38,23 @@ def run_command(boundary: Boundary, command: str, timeout: float) -> tuple[int, 
             "--mount",
             "--",
             sys.executable,
+            "-I",
             "-m",
             "minion.sandbox",
         ],
-        cwd=boundary.root,
+        cwd=_launch_cwd(str(boundary.root)),
         env=_child_env(boundary, command),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         start_new_session=True,
     )
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-        code = proc.returncode if proc.returncode is not None else 1
-    except subprocess.TimeoutExpired:
-        _kill_group(proc.pid)
-        stdout, stderr = proc.communicate()
-        code = 124
-        stderr += b"\ntimeout"
-    return code, _cap(stdout + stderr)
+    code, output, truncated, timed_out = _capture(proc, timeout)
+    text = output.decode("utf-8", errors="replace")
+    if truncated:
+        text += "\ntruncated"
+    if timed_out:
+        text += "\ntimeout"
+    return code, text
 
 
 def main() -> None:
@@ -65,7 +67,7 @@ def main() -> None:
 
 def _confine_and_exec() -> None:
     root = os.environ["MINION_ROOT"]
-    protected = [path for path in os.environ.get("MINION_PROTECTED", "").split("\0") if path]
+    protected = _protected_paths()
     command = os.environ["MINION_COMMAND"]
     _private_tmp(root)
     for path in protected:
@@ -186,9 +188,68 @@ def _child_env(boundary: Boundary, command: str) -> dict[str, str]:
     if "PATH" not in env:
         env["PATH"] = "/usr/bin:/bin"
     env["MINION_ROOT"] = str(boundary.root)
-    env["MINION_PROTECTED"] = "\0".join(str(path) for path in boundary.protected)
+    env["MINION_PROTECTED"] = json.dumps([str(path) for path in boundary.protected])
     env["MINION_COMMAND"] = command
     return env
+
+
+def _protected_paths() -> list[str]:
+    parsed = json.loads(os.environ.get("MINION_PROTECTED", "[]"))
+    if not isinstance(parsed, list) or not all(isinstance(item, str) for item in parsed):
+        raise BoundaryError("protected paths are invalid")
+    return parsed
+
+
+def _launch_cwd(root: str) -> str:
+    candidate = os.path.realpath(os.path.dirname(sys.executable))
+    root_real = os.path.realpath(root)
+    if candidate == root_real or candidate.startswith(root_real + os.sep):
+        return "/"
+    return candidate
+
+
+def _capture(proc: subprocess.Popen[bytes], timeout: float) -> tuple[int, bytes, bool, bool]:
+    pipes = [pipe for pipe in (proc.stdout, proc.stderr) if pipe is not None]
+    for pipe in pipes:
+        os.set_blocking(pipe.fileno(), False)
+    kept = bytearray()
+    truncated = False
+    timed_out = False
+    deadline = time.monotonic() + timeout
+    while pipes:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if timed_out:
+                break
+            _kill_group(proc.pid)
+            timed_out = True
+            deadline = time.monotonic() + 2
+            continue
+        readable, _, _ = select.select(pipes, [], [], remaining)
+        if not readable:
+            continue
+        for pipe in readable:
+            try:
+                data = os.read(pipe.fileno(), 65536)
+            except BlockingIOError:
+                continue
+            if data == b"":
+                pipes.remove(pipe)
+                continue
+            room = _OUTPUT_CAP - len(kept)
+            if room > 0:
+                kept.extend(data[:room])
+            if len(data) > max(room, 0):
+                truncated = True
+    try:
+        code = proc.wait(timeout=2)
+    finally:
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
+    if timed_out:
+        code = 124
+    return code if code is not None else 1, bytes(kept), truncated, timed_out
 
 
 def _kill_group(pid: int) -> None:
@@ -196,10 +257,6 @@ def _kill_group(pid: int) -> None:
         os.killpg(pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
-
-
-def _cap(data: bytes) -> str:
-    return data[:_OUTPUT_CAP].decode("utf-8", errors="replace")
 
 
 if __name__ == "__main__":

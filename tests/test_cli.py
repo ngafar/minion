@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -86,7 +87,8 @@ class CliTests(unittest.TestCase):
                     ]
                 )
             )
-            uv = Path.home() / ".local" / "bin" / "uv"
+            uv = shutil.which("uv")
+            self.assertIsNotNone(uv)
             completed = subprocess.run(
                 [
                     str(uv),
@@ -109,6 +111,24 @@ class CliTests(unittest.TestCase):
             self.assertEqual(completed.returncode, 0, completed.stderr)
             self.assertEqual(completed.stdout.strip(), "finished")
             self.assertEqual(target.read_text(), "two")
+
+    def test_script_without_a_terminal_turn_exits_1(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            target = root / "a.txt"
+            target.write_text("keep")
+            script = root / "turns.jsonl"
+            script.write_text(
+                json.dumps({"text": "", "calls": [{"tool": "edit", "path": "a.txt", "old": "missing", "new": "x"}]})
+            )
+            code, stdout, stderr = _run(
+                main,
+                ["--root", str(root), "--script", str(script), "no ending"],
+            )
+            self.assertEqual(code, 1)
+            self.assertNotIn("script ended", stdout)
+            self.assertIn("terminal", stderr)
+            self.assertEqual(target.read_text(), "keep")
 
     def test_max_steps_exits_1(self) -> None:
         with tempfile.TemporaryDirectory() as raw:

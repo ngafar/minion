@@ -17,6 +17,8 @@ Each line of the script is one model turn.
 
 A call is `read`, `edit`, or `exec`. `edit` has `path`, `old`, and `new`. `exec` has `command`.
 
+End the script with a turn that has no calls. If the script runs out before that turn, `minion` exits with status 1.
+
 The agent can read any path inside the workspace. It cannot write outside the workspace. It cannot write the `minion` package or a path you pass with `--protected`.
 
 ## Tests

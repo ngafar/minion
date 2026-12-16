@@ -12,10 +12,10 @@ class _Script:
         self._index = 0
 
     def complete(self, _messages: tuple[object, ...]) -> ModelTurn:
-        from minion.loop import ModelTurn
+        from minion.loop import ModelStopped, ModelTurn
 
         if self._index >= len(self._turns):
-            return ModelTurn("script ended", ())
+            raise ModelStopped("script ended before a terminal turn")
         turn = self._turns[self._index]
         self._index += 1
         return turn
@@ -52,8 +52,12 @@ def main(argv: list[str] | None = None) -> int:
     except (BoundaryError, ValueError, OSError) as exc:
         print(exc, file=sys.stderr)
         return 2
-    print(result.final)
-    return 0 if result.status == "finished" else 1
+    if result.status == "finished":
+        print(result.final)
+        return 0
+    if result.final:
+        print(result.final, file=sys.stderr)
+    return 1
 
 
 def _load_script(path: Path) -> _Script:

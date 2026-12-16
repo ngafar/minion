@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 from minion.boundary import Boundary
-from minion.loop import Edit, Exec, ModelTurn, Read, run
+from minion.loop import Edit, Exec, Message, ModelStopped, ModelTurn, Read, run
 
 
 class Script:
@@ -287,6 +287,158 @@ class LoopTests(unittest.TestCase):
                 self.assertTrue(_tool(result.messages, "exec").startswith("error exec"))
             finally:
                 host_tmp.unlink(missing_ok=True)
+
+    def test_two_protected_paths_still_run_and_stay_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            first = root / "one"
+            second = root / "two"
+            first.mkdir()
+            second.mkdir()
+            secret_a = first / "a.txt"
+            secret_b = second / "b.txt"
+            secret_a.write_text("safe-a")
+            secret_b.write_text("safe-b")
+            result = run(
+                Script(
+                    [
+                        ModelTurn(
+                            "",
+                            (
+                                Exec(
+                                    "printf ok > other.txt; printf pwned > one/a.txt; printf pwned > two/b.txt"
+                                ),
+                            ),
+                        ),
+                        ModelTurn("done", ()),
+                    ]
+                ),
+                Boundary.create(root, (first, second)),
+                "two protected paths",
+            )
+            self.assertEqual(result.status, "finished")
+            self.assertEqual((root / "other.txt").read_text(), "ok")
+            self.assertEqual(secret_a.read_text(), "safe-a")
+            self.assertEqual(secret_b.read_text(), "safe-b")
+
+    def test_workspace_package_does_not_shadow_the_runtime(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            package = root / "minion"
+            package.mkdir()
+            (package / "__init__.py").write_text("raise SystemExit('shadowed')\n")
+            (package / "sandbox.py").write_text("raise SystemExit('shadowed')\n")
+            result = run(
+                Script(
+                    [
+                        ModelTurn("", (Exec("printf ok > out.txt"),)),
+                        ModelTurn("done", ()),
+                    ]
+                ),
+                Boundary.create(root),
+                "shadow",
+            )
+            self.assertEqual((root / "out.txt").read_text(), "ok")
+            self.assertNotIn("shadowed", _tool(result.messages, "exec"))
+
+    def test_edit_preserves_crlf_and_mixed_newlines(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            crlf = root / "crlf.txt"
+            mixed = root / "mixed.txt"
+            crlf.write_bytes(b"old\r\nnext\r\n")
+            mixed.write_bytes(b"old\nkeep\r\n")
+            result = run(
+                Script(
+                    [
+                        ModelTurn("", (Read("crlf.txt"), Edit("crlf.txt", "old", "new"), Edit("mixed.txt", "old", "new"))),
+                        ModelTurn("done", ()),
+                    ]
+                ),
+                Boundary.create(root),
+                "newlines",
+            )
+            self.assertEqual(result.status, "finished")
+            self.assertEqual(crlf.read_bytes(), b"new\r\nnext\r\n")
+            self.assertEqual(mixed.read_bytes(), b"new\nkeep\r\n")
+            self.assertIn("old\r\nnext\r\n", _tool(result.messages, "read"))
+
+    def test_binary_edit_returns_an_error_and_leaves_the_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            target = root / "blob"
+            target.write_bytes(b"\xff\xfe")
+            result = run(
+                Script(
+                    [
+                        ModelTurn("", (Edit("blob", "x", "y"),)),
+                        ModelTurn("done", ()),
+                    ]
+                ),
+                Boundary.create(root),
+                "binary",
+            )
+            self.assertEqual(result.status, "finished")
+            self.assertEqual(target.read_bytes(), b"\xff\xfe")
+            self.assertTrue(_tool(result.messages, "edit").startswith("error edit"))
+
+    def test_long_command_output_is_truncated_and_the_command_finishes(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            result = run(
+                Script(
+                    [
+                        ModelTurn(
+                            "",
+                            (Exec("dd if=/dev/zero bs=1000 count=200 status=none | tr '\\0' y; printf ran > marker"),),
+                        ),
+                        ModelTurn("done", ()),
+                    ]
+                ),
+                Boundary.create(root),
+                "flood",
+            )
+            self.assertEqual((root / "marker").read_text(), "ran")
+            tool = _tool(result.messages, "exec")
+            self.assertIn("truncated", tool)
+            self.assertLess(len(tool), 80000)
+
+    def test_model_sees_the_edit_arguments_on_the_next_turn(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            target = root / "a.txt"
+            target.write_text("one")
+
+            class Remember:
+                def __init__(self) -> None:
+                    self.seen: tuple[Message, ...] = ()
+                    self.step = 0
+
+                def complete(self, messages: tuple[Message, ...]) -> ModelTurn:
+                    self.step += 1
+                    if self.step == 1:
+                        return ModelTurn("", (Edit("a.txt", "one", "two"),))
+                    self.seen = messages
+                    return ModelTurn("done", ())
+
+            model = Remember()
+            result = run(model, Boundary.create(root), "edit")
+            self.assertEqual(result.status, "finished")
+            self.assertEqual(target.read_text(), "two")
+            assistant = [message for message in model.seen if message.role == "assistant" and message.calls]
+            self.assertEqual(assistant[0].calls, (Edit("a.txt", "one", "two"),))
+
+    def test_model_stopped_is_incomplete(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+
+            class Stop:
+                def complete(self, _messages: tuple[object, ...]) -> ModelTurn:
+                    raise ModelStopped("script ended before a terminal turn")
+
+            result = run(Stop(), Boundary.create(root), "stop")
+            self.assertEqual(result.status, "incomplete")
+            self.assertIn("terminal", result.final)
 
     def test_timeout_kills_the_command(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
