@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from typing import Mapping
@@ -25,6 +27,11 @@ class _Queue:
 class _Raise:
     def post(self, url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> tuple[int, bytes]:
         raise OSError("raw-body-marker")
+
+
+class _HeaderLeak:
+    def post(self, url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> tuple[int, bytes]:
+        raise ValueError("Invalid header value b'Bearer dummy-value\\n'")
 
 
 class ChatTests(unittest.TestCase):
@@ -233,6 +240,65 @@ class ChatTests(unittest.TestCase):
                     self.assertNotIn(marker, result.final)
                     self.assertEqual(target.read_text(), "keep")
 
+    def test_cut_off_and_refused_turns_leave_the_file_unchanged(self) -> None:
+        cases = {
+            "length": {"finish_reason": "length", "message": {"content": "half"}},
+            "filter": {"finish_reason": "content_filter", "message": {"content": None}},
+            "refusal": {"message": {"content": None, "refusal": "no"}},
+        }
+        for name, choice in cases.items():
+            with self.subTest(name=name):
+                with tempfile.TemporaryDirectory() as raw:
+                    root = Path(raw)
+                    target = root / "a.txt"
+                    target.write_text("keep")
+                    body = json.dumps({"choices": [choice]}).encode()
+                    transport = _Queue([(200, body), (200, body)])
+                    model = ChatModel(Frontier("http://127.0.0.1:9", "m", "sk-test-key"), transport)
+                    with self.assertRaises(ModelError) as caught:
+                        model.complete((Message("user", "task"),))
+                    self.assertNotIn("sk-test-key", str(caught.exception))
+                    self.assertNotIn("half", str(caught.exception))
+                    result = run(model, Boundary.create(root), "edit it")
+                    self.assertEqual(result.status, "incomplete")
+                    self.assertNotIn("sk-test-key", result.final)
+                    self.assertEqual(target.read_text(), "keep")
+
+    def test_stop_with_a_null_refusal_is_a_finished_turn(self) -> None:
+        payload = {
+            "choices": [
+                {"finish_reason": "stop", "message": {"content": "done", "refusal": None}},
+            ]
+        }
+        transport = _Queue([(200, json.dumps(payload).encode())])
+        model = ChatModel(LlamaCpp("http://127.0.0.1:9", "m"), transport)
+        self.assertEqual(model.complete((Message("user", "task"),)), ModelTurn("done", ()))
+
+    def test_transport_value_error_hides_the_key(self) -> None:
+        model = ChatModel(Frontier("http://127.0.0.1:9", "m", "dummy-value"), _HeaderLeak())
+        with self.assertRaises(ModelError) as caught:
+            model.complete((Message("user", "task"),))
+        self.assertNotIn("dummy-value", str(caught.exception))
+
+    def test_short_http_body_is_incomplete_and_hides_the_key(self) -> None:
+        key = "dummy-value"
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            target = root / "a.txt"
+            target.write_text("keep")
+            with _short_body_server() as url:
+                model = ChatModel(Frontier(url, "m", key))
+                result = run(model, Boundary.create(root), "task")
+            self.assertEqual(result.status, "incomplete")
+            self.assertNotIn(key, result.final)
+            self.assertNotIn("IncompleteRead", result.final)
+            self.assertEqual(target.read_text(), "keep")
+
+    def test_newline_in_the_api_key_is_rejected_without_echoing_it(self) -> None:
+        with self.assertRaises(ValueError) as caught:
+            Frontier("http://127.0.0.1:9", "m", "dummy-value\n")
+        self.assertNotIn("dummy-value", str(caught.exception))
+
     def test_empty_endpoint_fields_raise(self) -> None:
         with self.assertRaises(ValueError):
             LlamaCpp("", "m")
@@ -244,6 +310,64 @@ class ChatTests(unittest.TestCase):
             Frontier("http://127.0.0.1:9", "", "k")
         with self.assertRaises(ValueError):
             Frontier("http://127.0.0.1:9", "m", "")
+
+
+class _ShortBody:
+    def __init__(self) -> None:
+        self._socket = socket.socket()
+        self._socket.bind(("127.0.0.1", 0))
+        self._socket.listen(1)
+        self.port = self._socket.getsockname()[1]
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        try:
+            conn, _ = self._socket.accept()
+        except OSError:
+            return
+        try:
+            _read_http(conn)
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\nConnection: close\r\n\r\n{")
+            conn.shutdown(socket.SHUT_WR)
+            while conn.recv(4096):
+                pass
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    def close(self) -> None:
+        self._socket.close()
+        self._thread.join(timeout=2)
+
+
+class _short_body_server:
+    def __enter__(self) -> str:
+        self._server = _ShortBody()
+        return f"http://127.0.0.1:{self._server.port}"
+
+    def __exit__(self, *args: object) -> None:
+        self._server.close()
+
+
+def _read_http(conn: socket.socket) -> None:
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = conn.recv(4096)
+        if not chunk:
+            return
+        data += chunk
+    head, rest = data.split(b"\r\n\r\n", 1)
+    length = 0
+    for line in head.split(b"\r\n"):
+        if line.lower().startswith(b"content-length:"):
+            length = int(line.split(b":", 1)[1].strip())
+    while len(rest) < length:
+        chunk = conn.recv(4096)
+        if not chunk:
+            return
+        rest += chunk
 
 
 def _response(content: str | None, calls: list[dict[str, object]] | None) -> bytes:

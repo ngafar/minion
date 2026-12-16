@@ -226,6 +226,29 @@ class CliTests(unittest.TestCase):
                 else:
                     os.environ["MINION_API_KEY"] = previous
 
+    def test_newline_in_the_api_key_stays_out_of_the_output(self) -> None:
+        with tempfile.TemporaryDirectory() as raw, _chat_server(_edit_then_text("done")) as (url, server):
+            root = Path(raw)
+            target = root / "a.txt"
+            target.write_text("keep")
+            previous = os.environ.pop("MINION_API_KEY", None)
+            os.environ["MINION_API_KEY"] = "dummy-value\n"
+            try:
+                code, stdout, stderr = _run(
+                    main,
+                    ["--root", str(root), "--frontier", url, "--model", "frontier-model", "edit the file"],
+                )
+            finally:
+                if previous is None:
+                    os.environ.pop("MINION_API_KEY", None)
+                else:
+                    os.environ["MINION_API_KEY"] = previous
+            self.assertEqual(code, 2)
+            self.assertEqual(server.requests, [])
+            self.assertEqual(target.read_text(), "keep")
+            self.assertNotIn("dummy-value", stdout)
+            self.assertNotIn("dummy-value", stderr)
+
     def test_conflicting_modes_exit_2_without_a_request(self) -> None:
         with tempfile.TemporaryDirectory() as raw, _chat_server(_edit_then_text("done")) as (url, server):
             root = Path(raw)
