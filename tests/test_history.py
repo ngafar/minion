@@ -61,8 +61,6 @@ class HistoryTests(unittest.TestCase):
                         3,
                         4,
                         None,
-                        None,
-                        None,
                         (
                             ModelStep(5, Usage(3, 4), "hello", (CallRecord("read", (("path", "a.txt"),)),)),
                             ToolStep("read", True, 2),
@@ -76,8 +74,6 @@ class HistoryTests(unittest.TestCase):
                         "incomplete",
                         "later",
                         8,
-                        None,
-                        None,
                         None,
                         None,
                         None,
@@ -110,107 +106,75 @@ class HistoryTests(unittest.TestCase):
             self.assertIsNone(recorded.latency_ms)
             self.assertIsNone(recorded.prompt_tokens)
             self.assertIsNone(recorded.completion_tokens)
-            self.assertIsNone(recorded.cost_usd)
+            self.assertIsNone(recorded.cached_tokens)
             self.assertEqual(recorded.steps, ())
 
-    def test_prices_turn_usage_into_an_exact_cost(self) -> None:
+    def test_cached_tokens_stay_separate_from_prompt_tokens(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             path = Path(raw) / "history.sqlite"
-            history = History(path, input_price=1_000_000, output_price=1_000_000)
+            history = History(path)
             try:
-                run_id = history.start("cost", "m", "frontier")
-                history.model_turn(run_id, 1, Usage(3, 4), "x", ())
-                history.finish(run_id, "finished", "x", 1)
+                present = history.start("present", "m", "frontier")
+                history.model_turn(present, 1, Usage(10, 4, 7), "a", ())
+                history.model_turn(present, 1, Usage(3, 1, 0), "b", ())
+                history.finish(present, "finished", "b", 2)
+                missing = history.start("missing", "m", "frontier")
+                history.model_turn(missing, 1, Usage(10, 4, 7), "a", ())
+                history.model_turn(missing, 1, Usage(3, 1, None), "b", ())
+                history.finish(missing, "finished", "b", 2)
+                unknown = history.start("unknown", "m", "script")
+                history.model_turn(unknown, 1, None, "done", ())
+                history.finish(unknown, "finished", "done", 1)
             finally:
                 history.close()
-            recorded = _runs(path)[0]
-            self.assertEqual(recorded.cost_usd, 7.0)
-            self.assertEqual(recorded.prompt_tokens, 3)
-            self.assertEqual(recorded.completion_tokens, 4)
-            self.assertEqual(recorded.input_price, 1_000_000)
-            self.assertEqual(recorded.output_price, 1_000_000)
+            present_run, missing_run, unknown_run = _runs(path)
+            self.assertEqual(present_run.prompt_tokens, 13)
+            self.assertEqual(present_run.completion_tokens, 5)
+            self.assertEqual(present_run.cached_tokens, 7)
+            self.assertEqual(present_run.steps[0].usage, Usage(10, 4, 7))
+            self.assertEqual(present_run.steps[1].usage, Usage(3, 1, 0))
+            self.assertEqual(missing_run.prompt_tokens, 13)
+            self.assertEqual(missing_run.completion_tokens, 5)
+            self.assertIsNone(missing_run.cached_tokens)
+            self.assertEqual(missing_run.steps[1].usage, Usage(3, 1, None))
+            self.assertIsNone(unknown_run.prompt_tokens)
+            self.assertIsNone(unknown_run.completion_tokens)
+            self.assertIsNone(unknown_run.cached_tokens)
+            self.assertIsNone(unknown_run.steps[0].usage)
 
-    def test_two_turns_sum_and_a_gap_or_failure_clears_the_total(self) -> None:
+    def test_known_failure_usage_is_kept_and_an_unknown_call_clears_the_total(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             path = Path(raw) / "history.sqlite"
-            history = History(path, input_price=1, output_price=1)
+            history = History(path)
             try:
-                full = history.start("full", "m", "llama")
-                history.model_turn(full, 1, Usage(1, 2), "a", ())
-                history.model_turn(full, 1, Usage(3, 4), "b", ())
-                history.finish(full, "finished", "b", 2)
+                counted = history.start("counted", "m", "llama")
+                history.model_turn(counted, 1, Usage(2, 3, 1), "a", ())
+                history.model_failed(counted, 2, "cut short", Usage(4, 5, 0))
+                history.finish(counted, "incomplete", "cut short", 3)
                 gap = history.start("gap", "m", "llama")
-                history.model_turn(gap, 1, Usage(9, 9), "kept", ())
-                history.model_turn(gap, 1, None, "missing", ())
-                history.finish(gap, "finished", "missing", 2)
-                failed = history.start("failed", "m", "llama")
-                history.model_turn(failed, 1, Usage(8, 8), "kept", ())
-                history.model_failed(failed, 3, "boom")
-                history.finish(failed, "incomplete", "boom", 4)
+                history.model_turn(gap, 1, Usage(8, 8, 2), "kept", ())
+                history.model_failed(gap, 3, "boom", None)
+                history.finish(gap, "incomplete", "boom", 4)
             finally:
                 history.close()
-            full_run, gap_run, failed_run = _runs(path)
-            self.assertEqual(full_run.prompt_tokens, 4)
-            self.assertEqual(full_run.completion_tokens, 6)
-            self.assertEqual(full_run.cost_usd, 10 / 1_000_000)
+            counted_run, gap_run = _runs(path)
+            self.assertEqual(counted_run.prompt_tokens, 6)
+            self.assertEqual(counted_run.completion_tokens, 8)
+            self.assertEqual(counted_run.cached_tokens, 1)
+            self.assertEqual(counted_run.steps[0].usage, Usage(2, 3, 1))
+            self.assertIsInstance(counted_run.steps[1], ModelFailure)
+            assert isinstance(counted_run.steps[1], ModelFailure)
+            self.assertEqual(counted_run.steps[1].usage, Usage(4, 5, 0))
             self.assertIsNone(gap_run.prompt_tokens)
             self.assertIsNone(gap_run.completion_tokens)
-            self.assertIsNone(gap_run.cost_usd)
-            self.assertEqual(gap_run.steps[0].usage, Usage(9, 9))
+            self.assertIsNone(gap_run.cached_tokens)
+            self.assertEqual(gap_run.steps[0].usage, Usage(8, 8, 2))
+            assert isinstance(gap_run.steps[1], ModelFailure)
             self.assertIsNone(gap_run.steps[1].usage)
-            self.assertEqual(gap_run.input_price, 1)
-            self.assertIsNone(failed_run.prompt_tokens)
-            self.assertIsNone(failed_run.completion_tokens)
-            self.assertIsNone(failed_run.cost_usd)
-            self.assertEqual(failed_run.steps[0].usage, Usage(8, 8))
-            self.assertIsInstance(failed_run.steps[1], ModelFailure)
 
-    def test_missing_usage_stores_null_tokens_and_null_cost(self) -> None:
+    def test_unknown_source_raises_before_a_run_row(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
-            path = Path(raw) / "history.sqlite"
-            history = History(path, input_price=5, output_price=7)
-            try:
-                run_id = history.start("script", "", "script")
-                history.model_turn(run_id, 1, None, "done", ())
-                history.finish(run_id, "finished", "done", 1)
-            finally:
-                history.close()
-            recorded = _runs(path)[0]
-            self.assertIsNone(recorded.prompt_tokens)
-            self.assertIsNone(recorded.completion_tokens)
-            self.assertIsNone(recorded.cost_usd)
-            self.assertEqual(recorded.input_price, 5)
-            self.assertEqual(recorded.output_price, 7)
-            self.assertIsNone(recorded.steps[0].usage)
-
-    def test_zero_price_stores_zero_cost_when_usage_exists(self) -> None:
-        with tempfile.TemporaryDirectory() as raw:
-            path = Path(raw) / "history.sqlite"
-            history = History(path, input_price=0, output_price=0)
-            try:
-                run_id = history.start("free", "m", "llama")
-                history.model_turn(run_id, 1, Usage(3, 4), "x", ())
-                history.finish(run_id, "finished", "x", 1)
-            finally:
-                history.close()
-            recorded = _runs(path)[0]
-            self.assertEqual(recorded.cost_usd, 0.0)
-            self.assertIsNotNone(recorded.cost_usd)
-
-    def test_bad_prices_and_source_raise_before_a_run_row(self) -> None:
-        with tempfile.TemporaryDirectory() as raw:
-            root = Path(raw)
-            missing = root / "missing.sqlite"
-            with self.assertRaises(ValueError):
-                History(missing, input_price=1)
-            self.assertFalse(missing.exists())
-            for prices in ((-1, 1), (float("nan"), 1), (1, float("inf")), (float("-inf"), 0)):
-                with self.subTest(prices=prices):
-                    target = root / "bad.sqlite"
-                    with self.assertRaises(ValueError):
-                        History(target, input_price=prices[0], output_price=prices[1])
-                    self.assertFalse(target.exists())
-            history = History(root / "ok.sqlite")
+            history = History(Path(raw) / "ok.sqlite")
             try:
                 with self.assertRaises(ValueError):
                     history.start("task", "m", "other")
@@ -354,6 +318,37 @@ class RunHistoryTests(unittest.TestCase):
                     self.assertIsInstance(recorded.steps[0], ModelFailure)
                     assert isinstance(recorded.steps[0], ModelFailure)
                     self.assertEqual(recorded.steps[0].error, str(exc))
+                    self.assertIsNone(recorded.steps[0].usage)
+                    self.assertIsNone(recorded.prompt_tokens)
+
+    def test_failed_turn_keeps_known_usage_and_does_not_edit(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            target = root / "a.txt"
+            target.write_text("keep")
+            path = root / "history.sqlite"
+
+            class CutOff:
+                def complete(self, _messages: tuple[object, ...]) -> ModelTurn:
+                    raise ModelError("model response was cut short", Usage(4, 5, 2))
+
+            history = History(path)
+            try:
+                result = run(CutOff(), Boundary.create(root), "edit it", history=history, source="llama", model_name="m")
+            finally:
+                history.close()
+            self.assertEqual(result.status, "incomplete")
+            self.assertEqual(target.read_text(), "keep")
+            recorded = _runs(path)[0]
+            self.assertEqual(recorded.prompt_tokens, 4)
+            self.assertEqual(recorded.completion_tokens, 5)
+            self.assertEqual(recorded.cached_tokens, 2)
+            self.assertEqual(recorded.model, "m")
+            self.assertEqual(recorded.source, "llama")
+            self.assertEqual(len(recorded.steps), 1)
+            assert isinstance(recorded.steps[0], ModelFailure)
+            self.assertEqual(recorded.steps[0].usage, Usage(4, 5, 2))
+            self.assertEqual(recorded.steps[0].error, "model response was cut short")
 
     def test_max_steps_is_recorded(self) -> None:
         with tempfile.TemporaryDirectory() as raw:

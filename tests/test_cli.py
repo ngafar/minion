@@ -316,17 +316,7 @@ class CliTests(unittest.TestCase):
             )
             code, stdout, stderr = _run(
                 main,
-                [
-                    "--root",
-                    str(root),
-                    "--script",
-                    str(script),
-                    "--input-price",
-                    "0",
-                    "--output-price",
-                    "0",
-                    "update it",
-                ],
+                ["--root", str(root), "--script", str(script), "update it"],
             )
             self.assertEqual(code, 0, stderr)
             self.assertEqual(stdout.strip(), "done")
@@ -341,9 +331,7 @@ class CliTests(unittest.TestCase):
             self.assertEqual(recorded.task, "update it")
             self.assertIsNone(recorded.prompt_tokens)
             self.assertIsNone(recorded.completion_tokens)
-            self.assertIsNone(recorded.cost_usd)
-            self.assertEqual(recorded.input_price, 0)
-            self.assertEqual(recorded.output_price, 0)
+            self.assertIsNone(recorded.cached_tokens)
             self.assertEqual(target.read_text(), "twox")
             model_steps = [step for step in recorded.steps if isinstance(step, ModelStep)]
             tool_steps = [step for step in recorded.steps if isinstance(step, ToolStep)]
@@ -366,7 +354,7 @@ class CliTests(unittest.TestCase):
             self.assertEqual(runs[0].status, "finished")
             self.assertEqual(runs[1].status, "finished")
 
-    def test_bad_prices_and_root_history_leave_the_file_and_skip_the_run(self) -> None:
+    def test_root_history_leaves_the_file_and_skips_the_run(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
             target = root / "a.txt"
@@ -378,29 +366,6 @@ class CliTests(unittest.TestCase):
                     {"text": "done", "calls": []},
                 ],
             )
-            logs = root / "logs"
-            logs.mkdir()
-            priced = logs / "history.sqlite"
-            History(priced).close()
-            priced_before = priced.read_bytes()
-            price_cases = [
-                ["--input-price", "1"],
-                ["--output-price", "1"],
-                ["--input-price", "-1", "--output-price", "1"],
-                ["--input-price", "nan", "--output-price", "1"],
-                ["--input-price", "1", "--output-price", "inf"],
-                ["--input-price=-inf", "--output-price", "0"],
-            ]
-            for extra in price_cases:
-                with self.subTest(extra=extra):
-                    code, _stdout, _stderr = _run(
-                        main,
-                        ["--root", str(root), "--history", "logs/history.sqlite", "--script", str(script), *extra, "task"],
-                    )
-                    self.assertEqual(code, 2)
-                    self.assertEqual(target.read_text(), "keep")
-                    self.assertEqual(priced.read_bytes(), priced_before)
-                    self.assertEqual(_runs(priced), ())
             rooted = root / "history.sqlite"
             History(rooted).close()
             rooted_before = rooted.read_bytes()
@@ -413,6 +378,45 @@ class CliTests(unittest.TestCase):
             self.assertEqual(rooted.read_bytes(), rooted_before)
             self.assertEqual(_runs(rooted), ())
             self.assertFalse((root / ".minion").exists())
+
+    def test_relative_and_symlink_history_cannot_leave_the_workspace(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            parent = Path(raw)
+            root = parent / "work"
+            root.mkdir()
+            target = root / "a.txt"
+            target.write_text("keep")
+            script = _write_script(
+                root,
+                [
+                    {"text": "", "calls": [{"tool": "edit", "path": "a.txt", "old": "keep", "new": "changed"}]},
+                    {"text": "done", "calls": []},
+                ],
+            )
+            outside = parent / "logs"
+            code, _stdout, stderr = _run(
+                main,
+                ["--root", str(root), "--history", "../logs/history.sqlite", "--script", str(script), "escape"],
+            )
+            self.assertEqual(code, 2)
+            self.assertIn("inside the workspace", stderr)
+            self.assertFalse(outside.exists())
+            self.assertEqual(target.read_text(), "keep")
+            self.assertFalse((root / ".minion").exists())
+            linked = parent / "linked-out"
+            linked.mkdir()
+            (root / ".minion").symlink_to(linked, target_is_directory=True)
+            before = sorted(path.name for path in linked.iterdir())
+            code, _stdout, stderr = _run(
+                main,
+                ["--root", str(root), "--script", str(script), "escape"],
+            )
+            self.assertEqual(code, 2)
+            self.assertIn("inside the workspace", stderr)
+            self.assertEqual(sorted(path.name for path in linked.iterdir()), before)
+            self.assertFalse((linked / "history.sqlite").exists())
+            self.assertEqual(target.read_text(), "keep")
+            self.assertTrue((root / ".minion").is_symlink())
 
     def test_tools_cannot_destroy_the_history_log(self) -> None:
         with tempfile.TemporaryDirectory() as raw:

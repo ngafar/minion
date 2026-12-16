@@ -62,7 +62,9 @@ class ModelStopped(Exception):
 
 
 class ModelError(Exception):
-    pass
+    def __init__(self, message: str, usage: Usage | None = None) -> None:
+        super().__init__(message)
+        self.usage = usage
 
 
 @dataclass(frozen=True)
@@ -104,7 +106,8 @@ def run(
         except (ModelStopped, ModelError) as exc:
             text = str(exc)
             if history is not None and tick is not None:
-                history.model_failed(run_id, _millis(tick, started), text)
+                usage = exc.usage if isinstance(exc, ModelError) else None
+                history.model_failed(run_id, _millis(tick, started), text, usage)
                 history.finish(run_id, "incomplete", text, _millis(tick, started_run))
             return RunResult("incomplete", text, tuple(messages))
         if history is not None and tick is not None:

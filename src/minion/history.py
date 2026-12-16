@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import math
 import sqlite3
 import uuid
 from dataclasses import dataclass
@@ -13,6 +12,7 @@ from pathlib import Path
 class Usage:
     prompt_tokens: int
     completion_tokens: int
+    cached_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -40,6 +40,7 @@ class ToolStep:
 class ModelFailure:
     latency_ms: int
     error: str
+    usage: Usage | None
 
 
 Step = ModelStep | ToolStep | ModelFailure
@@ -56,9 +57,7 @@ class RecordedRun:
     latency_ms: int | None
     prompt_tokens: int | None
     completion_tokens: int | None
-    cost_usd: float | None
-    input_price: float | None
-    output_price: float | None
+    cached_tokens: int | None
     steps: tuple[Step, ...]
 
 
@@ -78,35 +77,18 @@ CREATE TABLE IF NOT EXISTS events (
 """
 
 
-def cost_usd(usage: Usage | None, input_price: float | None, output_price: float | None) -> float | None:
-    if usage is None or input_price is None or output_price is None:
-        return None
-    return (usage.prompt_tokens * input_price + usage.completion_tokens * output_price) / 1_000_000
-
-
-def _prices(input_price: float | None, output_price: float | None) -> tuple[float | None, float | None]:
-    if input_price is None and output_price is None:
-        return None, None
-    if input_price is None or output_price is None:
-        raise ValueError("set both prices or neither")
-    return _price(input_price), _price(output_price)
-
-
-def _price(value: float) -> float:
-    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
-        raise ValueError("price must be a finite number that is zero or greater")
-    return float(value)
+def _token_fields(usage: Usage | None) -> dict[str, int | None]:
+    if usage is None:
+        return {"prompt_tokens": None, "completion_tokens": None, "cached_tokens": None}
+    return {
+        "prompt_tokens": usage.prompt_tokens,
+        "completion_tokens": usage.completion_tokens,
+        "cached_tokens": usage.cached_tokens,
+    }
 
 
 class History:
-    def __init__(
-        self,
-        path: str | Path,
-        *,
-        input_price: float | None = None,
-        output_price: float | None = None,
-    ) -> None:
-        self._input_price, self._output_price = _prices(input_price, output_price)
+    def __init__(self, path: str | Path) -> None:
         self._conn = sqlite3.connect(path)
         try:
             self._conn.execute(_CREATE)
@@ -130,36 +112,30 @@ class History:
         text: str,
         calls: tuple[CallRecord, ...],
     ) -> None:
-        if usage is None:
-            prompt: int | None = None
-            completion: int | None = None
-        else:
-            prompt = usage.prompt_tokens
-            completion = usage.completion_tokens
         self._append(
             run_id,
             "model_turn",
             {
                 "latency_ms": latency_ms,
-                "prompt_tokens": prompt,
-                "completion_tokens": completion,
                 "text": text,
                 "calls": [{"tool": call.tool, "args": call.args} for call in calls],
+                **_token_fields(usage),
             },
         )
 
     def tool_result(self, run_id: str, tool: str, ok: bool, latency_ms: int) -> None:
         self._append(run_id, "tool_result", {"tool": tool, "ok": ok, "latency_ms": latency_ms})
 
-    def model_failed(self, run_id: str, latency_ms: int, error: str) -> None:
-        self._append(run_id, "model_failed", {"latency_ms": latency_ms, "error": error})
+    def model_failed(self, run_id: str, latency_ms: int, error: str, usage: Usage | None) -> None:
+        self._append(
+            run_id,
+            "model_failed",
+            {"latency_ms": latency_ms, "error": error, **_token_fields(usage)},
+        )
 
     def finish(self, run_id: str, status: str, final: str, latency_ms: int) -> None:
         if status not in _STATUSES:
             raise ValueError(f"unknown status {status}")
-        usage = self._usage_total(run_id)
-        prompt = None if usage is None else usage.prompt_tokens
-        completion = None if usage is None else usage.completion_tokens
         self._append(
             run_id,
             "run_finished",
@@ -167,11 +143,7 @@ class History:
                 "status": status,
                 "final": final,
                 "latency_ms": latency_ms,
-                "prompt_tokens": prompt,
-                "completion_tokens": completion,
-                "cost_usd": cost_usd(usage, self._input_price, self._output_price),
-                "input_price": self._input_price,
-                "output_price": self._output_price,
+                **_token_fields(self._usage_total(run_id)),
             },
         )
 
@@ -203,24 +175,28 @@ class History:
         ).fetchall()
         prompt = 0
         completion = 0
-        complete = True
+        cached = 0
+        saw = False
+        known = True
+        cache_known = True
         for kind, payload in rows:
             if not isinstance(payload, str):
                 raise ValueError("invalid event payload")
             parsed = _object(payload)
-            if kind == "model_failed":
-                _failure(parsed)
-                complete = False
+            usage = _failure(parsed).usage if kind == "model_failed" else _model_step(parsed).usage
+            saw = True
+            if usage is None:
+                known = False
                 continue
-            step = _model_step(parsed)
-            if step.usage is None:
-                complete = False
+            prompt += usage.prompt_tokens
+            completion += usage.completion_tokens
+            if usage.cached_tokens is None:
+                cache_known = False
                 continue
-            prompt += step.usage.prompt_tokens
-            completion += step.usage.completion_tokens
-        if not complete:
+            cached += usage.cached_tokens
+        if not saw or not known:
             return None
-        return Usage(prompt, completion)
+        return Usage(prompt, completion, cached if cache_known else None)
 
     def _append(self, run_id: str, kind: str, payload: dict[str, object]) -> None:
         row = self._conn.execute(
@@ -256,9 +232,8 @@ def _recorded(run_id: str, events: list[tuple[str, dict[str, object]]]) -> Recor
         raise ValueError("invalid event payload")
     recorded_steps = tuple(steps)
     if finished is None:
-        return RecordedRun(run_id, task, model, source, None, "", None, None, None, None, None, None, recorded_steps)
-    prompt, completion = _int_pair(finished, "prompt_tokens", "completion_tokens")
-    input_price, output_price = _number_pair(finished, "input_price", "output_price")
+        return RecordedRun(run_id, task, model, source, None, "", None, None, None, None, recorded_steps)
+    usage = _stored_usage(finished)
     return RecordedRun(
         run_id,
         task,
@@ -267,11 +242,9 @@ def _recorded(run_id: str, events: list[tuple[str, dict[str, object]]]) -> Recor
         _status(finished),
         _string(finished, "final"),
         _integer(finished, "latency_ms"),
-        prompt,
-        completion,
-        _number(finished, "cost_usd"),
-        input_price,
-        output_price,
+        None if usage is None else usage.prompt_tokens,
+        None if usage is None else usage.completion_tokens,
+        None if usage is None else usage.cached_tokens,
         recorded_steps,
     )
 
@@ -287,11 +260,9 @@ def _step(kind: str, payload: dict[str, object]) -> Step:
 
 
 def _model_step(payload: dict[str, object]) -> ModelStep:
-    prompt, completion = _int_pair(payload, "prompt_tokens", "completion_tokens")
-    usage = None if prompt is None or completion is None else Usage(prompt, completion)
     return ModelStep(
         _integer(payload, "latency_ms"),
-        usage,
+        _stored_usage(payload),
         _string(payload, "text"),
         _calls(payload.get("calls")),
     )
@@ -305,7 +276,18 @@ def _tool_step(payload: dict[str, object]) -> ToolStep:
 
 
 def _failure(payload: dict[str, object]) -> ModelFailure:
-    return ModelFailure(_integer(payload, "latency_ms"), _string(payload, "error"))
+    return ModelFailure(_integer(payload, "latency_ms"), _string(payload, "error"), _stored_usage(payload))
+
+
+def _stored_usage(payload: dict[str, object]) -> Usage | None:
+    prompt = _maybe_int(payload, "prompt_tokens")
+    completion = _maybe_int(payload, "completion_tokens")
+    cached = _maybe_int(payload, "cached_tokens")
+    if (prompt is None) != (completion is None) or (prompt is None and cached is not None):
+        raise ValueError("invalid event payload")
+    if prompt is None or completion is None:
+        return None
+    return Usage(prompt, completion, cached)
 
 
 def _calls(raw: object) -> tuple[CallRecord, ...]:
@@ -374,14 +356,6 @@ def _integer(payload: dict[str, object], key: str) -> int:
     return value
 
 
-def _int_pair(payload: dict[str, object], left: str, right: str) -> tuple[int | None, int | None]:
-    first = _maybe_int(payload, left)
-    second = _maybe_int(payload, right)
-    if (first is None) != (second is None):
-        raise ValueError("invalid event payload")
-    return first, second
-
-
 def _maybe_int(payload: dict[str, object], key: str) -> int | None:
     if key not in payload:
         raise ValueError("invalid event payload")
@@ -391,25 +365,3 @@ def _maybe_int(payload: dict[str, object], key: str) -> int | None:
     if type(value) is not int:
         raise ValueError("invalid event payload")
     return value
-
-
-def _number(payload: dict[str, object], key: str) -> float | None:
-    if key not in payload:
-        raise ValueError("invalid event payload")
-    return _finite(payload[key])
-
-
-def _number_pair(payload: dict[str, object], left: str, right: str) -> tuple[float | None, float | None]:
-    first = _number(payload, left)
-    second = _number(payload, right)
-    if (first is None) != (second is None):
-        raise ValueError("invalid event payload")
-    return first, second
-
-
-def _finite(value: object) -> float | None:
-    if value is None:
-        return None
-    if type(value) not in (int, float) or not math.isfinite(value):
-        raise ValueError("invalid event payload")
-    return float(value)

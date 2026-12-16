@@ -11,7 +11,7 @@ from typing import Mapping
 
 from minion.boundary import Boundary
 from minion.chat import ChatModel, Frontier, LlamaCpp
-from minion.history import History, RecordedRun, Usage
+from minion.history import History, ModelFailure, RecordedRun, Usage
 from minion.loop import Edit, Exec, Message, ModelError, ModelTurn, Read, RunResult, run
 
 
@@ -310,8 +310,9 @@ class ChatTests(unittest.TestCase):
         self.assertEqual(result.final, "done")
         self.assertEqual(recorded.prompt_tokens, 3)
         self.assertEqual(recorded.completion_tokens, 4)
+        self.assertIsNone(recorded.cached_tokens)
         self.assertNotEqual(recorded.prompt_tokens, 99)
-        self.assertEqual(recorded.steps[0].usage, Usage(3, 4))
+        self.assertEqual(recorded.steps[0].usage, Usage(3, 4, None))
 
     def test_absent_or_bad_usage_still_finishes_with_null_tokens(self) -> None:
         cases: dict[str, dict[str, object]] = {
@@ -336,7 +337,119 @@ class ChatTests(unittest.TestCase):
                 self.assertEqual(result.final, "done")
                 self.assertIsNone(recorded.prompt_tokens)
                 self.assertIsNone(recorded.completion_tokens)
+                self.assertIsNone(recorded.cached_tokens)
                 self.assertIsNone(recorded.steps[0].usage)
+
+    def test_cache_metadata_present_absent_and_malformed(self) -> None:
+        base = {"prompt_tokens": 10, "completion_tokens": 2}
+        present, recorded = _record_usage(
+            {
+                "usage": {**base, "prompt_tokens_details": {"cached_tokens": 4}},
+                "choices": [{"message": {"content": "done"}}],
+            }
+        )
+        self.assertEqual(present.status, "finished")
+        self.assertEqual(recorded.prompt_tokens, 10)
+        self.assertEqual(recorded.cached_tokens, 4)
+        self.assertEqual(recorded.steps[0].usage, Usage(10, 2, 4))
+        zero, recorded = _record_usage(
+            {
+                "usage": {**base, "prompt_tokens_details": {"cached_tokens": 0, "audio_tokens": 1}},
+                "choices": [{"message": {"content": "done"}}],
+            }
+        )
+        self.assertEqual(zero.status, "finished")
+        self.assertEqual(recorded.cached_tokens, 0)
+        self.assertEqual(recorded.steps[0].usage, Usage(10, 2, 0))
+        malformed: dict[str, object] = {
+            "no details": base,
+            "null details": {**base, "prompt_tokens_details": None},
+            "list details": {**base, "prompt_tokens_details": []},
+            "text details": {**base, "prompt_tokens_details": "4"},
+            "missing cached": {**base, "prompt_tokens_details": {"audio_tokens": 1}},
+            "null cached": {**base, "prompt_tokens_details": {"cached_tokens": None}},
+            "bool cached": {**base, "prompt_tokens_details": {"cached_tokens": True}},
+            "negative cached": {**base, "prompt_tokens_details": {"cached_tokens": -1}},
+            "text cached": {**base, "prompt_tokens_details": {"cached_tokens": "4"}},
+            "float cached": {**base, "prompt_tokens_details": {"cached_tokens": 1.0}},
+        }
+        for name, usage in malformed.items():
+            with self.subTest(name=name):
+                result, recorded = _record_usage(
+                    {"usage": usage, "choices": [{"message": {"content": "done"}}]}
+                )
+                self.assertEqual(result.status, "finished")
+                self.assertEqual(recorded.prompt_tokens, 10)
+                self.assertEqual(recorded.completion_tokens, 2)
+                self.assertIsNone(recorded.cached_tokens)
+                self.assertEqual(recorded.steps[0].usage, Usage(10, 2, None))
+
+    def test_terminated_responses_keep_usage_and_skip_tools(self) -> None:
+        edit = _function({"name": "edit", "arguments": {"path": "a.txt", "old": "keep", "new": "changed"}})
+        usage = {"prompt_tokens": 6, "completion_tokens": 1, "prompt_tokens_details": {"cached_tokens": 0}}
+        cases = {
+            "length": {"finish_reason": "length", "message": {"content": "half", "tool_calls": [edit]}},
+            "filter": {"finish_reason": "content_filter", "message": {"content": None, "tool_calls": [edit]}},
+            "refusal": {"message": {"content": None, "refusal": "no", "tool_calls": [edit]}},
+            "length without usage": {"finish_reason": "length", "message": {"content": "half", "tool_calls": [edit]}},
+        }
+        for name, choice in cases.items():
+            with self.subTest(name=name):
+                payload: dict[str, object] = {"choices": [choice]}
+                if name != "length without usage":
+                    payload["usage"] = usage
+                with tempfile.TemporaryDirectory() as raw:
+                    root = Path(raw)
+                    target = root / "a.txt"
+                    target.write_text("keep")
+                    body = json.dumps(payload).encode()
+                    model = ChatModel(
+                        Frontier("http://127.0.0.1:9", "m", "sk-test-key"),
+                        _Queue([(200, body), (200, body)]),
+                    )
+                    with self.assertRaises(ModelError) as caught:
+                        model.complete((Message("user", "task"),))
+                    self.assertNotIn("sk-test-key", str(caught.exception))
+                    self.assertNotIn("half", str(caught.exception))
+                    self.assertNotIn("changed", str(caught.exception))
+                    if name == "length without usage":
+                        self.assertIsNone(caught.exception.usage)
+                    else:
+                        self.assertEqual(caught.exception.usage, Usage(6, 1, 0))
+                    path = root / "history.sqlite"
+                    history = History(path)
+                    try:
+                        result = run(
+                            model,
+                            Boundary.create(root),
+                            "edit it",
+                            history=history,
+                            model_name="m",
+                            source="frontier",
+                        )
+                    finally:
+                        history.close()
+                    self.assertEqual(result.status, "incomplete")
+                    self.assertEqual(target.read_text(), "keep")
+                    recorded = History(path)
+                    try:
+                        found = recorded.runs()[0]
+                    finally:
+                        recorded.close()
+                    self.assertEqual(found.status, "incomplete")
+                    self.assertEqual(len(found.steps), 1)
+                    self.assertIsInstance(found.steps[0], ModelFailure)
+                    if name == "length without usage":
+                        self.assertIsNone(found.prompt_tokens)
+                        self.assertIsNone(found.cached_tokens)
+                        assert isinstance(found.steps[0], ModelFailure)
+                        self.assertIsNone(found.steps[0].usage)
+                    else:
+                        self.assertEqual(found.prompt_tokens, 6)
+                        self.assertEqual(found.completion_tokens, 1)
+                        self.assertEqual(found.cached_tokens, 0)
+                        assert isinstance(found.steps[0], ModelFailure)
+                        self.assertEqual(found.steps[0].usage, Usage(6, 1, 0))
 
     def test_empty_endpoint_fields_raise(self) -> None:
         with self.assertRaises(ValueError):

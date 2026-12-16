@@ -26,7 +26,7 @@ class _Script:
 def main(argv: list[str] | None = None) -> int:
     from minion.boundary import Boundary, BoundaryError
     from minion.chat import ChatModel, Frontier, LlamaCpp
-    from minion.history import History, _prices
+    from minion.history import History
     from minion.loop import run
 
     parser = argparse.ArgumentParser(prog="minion")
@@ -39,8 +39,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--frontier")
     parser.add_argument("--model")
     parser.add_argument("--history", type=Path)
-    parser.add_argument("--input-price", type=float)
-    parser.add_argument("--output-price", type=float)
     parser.add_argument("task", nargs="?")
     args = parser.parse_args(argv)
     if args.root is None or args.task is None or _mode_rejected(args):
@@ -58,7 +56,6 @@ def main(argv: list[str] | None = None) -> int:
         protected.append(path if path.is_absolute() else args.root / path)
     history = None
     try:
-        input_price, output_price = _prices(args.input_price, args.output_price)
         if not args.root.resolve().is_dir():
             Boundary.create(args.root)
         history_path = _history_file(args.root, args.history)
@@ -77,7 +74,7 @@ def main(argv: list[str] | None = None) -> int:
             source = "frontier"
         if _protect_history(args.root, history_path, protected):
             boundary = Boundary.create(args.root, tuple(protected))
-        history = History(history_path, input_price=input_price, output_price=output_price)
+        history = History(history_path)
         result = run(
             model,
             boundary,
@@ -104,13 +101,19 @@ def main(argv: list[str] | None = None) -> int:
 
 def _history_file(root: Path, given: Path | None) -> Path:
     resolved_root = root.resolve()
-    if given is None:
-        history_path = (root / ".minion" / "history.sqlite").resolve()
-    elif given.is_absolute():
+    if given is not None and given.is_absolute():
         history_path = given.resolve()
+        supplied_absolute = True
     else:
-        history_path = (root / given).resolve()
-    if history_path.is_relative_to(resolved_root) and history_path.parent == resolved_root:
+        relative = Path(".minion") / "history.sqlite" if given is None else given
+        history_path = (root / relative).resolve()
+        supplied_absolute = False
+    inside = history_path.is_relative_to(resolved_root) and history_path != resolved_root
+    if not inside:
+        if supplied_absolute:
+            return history_path
+        raise ValueError("history file must stay inside the workspace")
+    if history_path.parent == resolved_root:
         raise ValueError("history file must be in a subdirectory of the workspace")
     return history_path
 
