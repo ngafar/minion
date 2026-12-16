@@ -14,6 +14,16 @@ def _runtime_dir() -> Path:
     return Path(__file__).resolve().parent
 
 
+def resolve_package_read(raw: str, root: Path | None = None) -> Path:
+    base = _runtime_dir() if root is None else root.resolve()
+    candidate = Path(raw)
+    full = candidate if candidate.is_absolute() else base / candidate
+    resolved = full.resolve(strict=False)
+    if not resolved.is_relative_to(base):
+        raise BoundaryError(f"{raw} is outside the package")
+    return resolved
+
+
 @dataclass(frozen=True)
 class Boundary:
     root: Path
