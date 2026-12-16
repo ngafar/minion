@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -25,6 +26,7 @@ class _Script:
 def main(argv: list[str] | None = None) -> int:
     from minion.boundary import Boundary, BoundaryError
     from minion.chat import ChatModel, Frontier, LlamaCpp
+    from minion.history import History, _prices
     from minion.loop import run
 
     parser = argparse.ArgumentParser(prog="minion")
@@ -36,6 +38,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--llama")
     parser.add_argument("--frontier")
     parser.add_argument("--model")
+    parser.add_argument("--history", type=Path)
+    parser.add_argument("--input-price", type=float)
+    parser.add_argument("--output-price", type=float)
     parser.add_argument("task", nargs="?")
     args = parser.parse_args(argv)
     if args.root is None or args.task is None or _mode_rejected(args):
@@ -51,30 +56,72 @@ def main(argv: list[str] | None = None) -> int:
     protected: list[Path] = []
     for path in args.protected:
         protected.append(path if path.is_absolute() else args.root / path)
+    history = None
     try:
+        input_price, output_price = _prices(args.input_price, args.output_price)
+        if not args.root.resolve().is_dir():
+            Boundary.create(args.root)
+        history_path = _history_file(args.root, args.history)
         boundary = Boundary.create(args.root, tuple(protected))
         if args.script is not None:
             model = _load_script(args.script)
+            model_name = ""
+            source = "script"
         elif args.llama is not None:
             model = ChatModel(LlamaCpp(args.llama, args.model))
+            model_name = args.model
+            source = "llama"
         else:
             model = ChatModel(Frontier(args.frontier, args.model, api_key))
+            model_name = args.model
+            source = "frontier"
+        if _protect_history(args.root, history_path, protected):
+            boundary = Boundary.create(args.root, tuple(protected))
+        history = History(history_path, input_price=input_price, output_price=output_price)
         result = run(
             model,
             boundary,
             args.task,
             max_steps=args.max_steps,
             timeout=args.timeout,
+            history=history,
+            model_name=model_name,
+            source=source,
         )
-    except (BoundaryError, ValueError, OSError) as exc:
+    except (BoundaryError, ValueError, OSError, sqlite3.Error) as exc:
         print(exc, file=sys.stderr)
         return 2
+    finally:
+        if history is not None:
+            history.close()
     if result.status == "finished":
         print(result.final)
         return 0
     if result.final:
         print(result.final, file=sys.stderr)
     return 1
+
+
+def _history_file(root: Path, given: Path | None) -> Path:
+    resolved_root = root.resolve()
+    if given is None:
+        history_path = (root / ".minion" / "history.sqlite").resolve()
+    elif given.is_absolute():
+        history_path = given.resolve()
+    else:
+        history_path = (root / given).resolve()
+    if history_path.is_relative_to(resolved_root) and history_path.parent == resolved_root:
+        raise ValueError("history file must be in a subdirectory of the workspace")
+    return history_path
+
+
+def _protect_history(root: Path, history_path: Path, protected: list[Path]) -> bool:
+    parent = history_path.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    if not parent.is_relative_to(root.resolve()):
+        return False
+    protected.append(parent)
+    return True
 
 
 def _mode_rejected(args: argparse.Namespace) -> bool:
