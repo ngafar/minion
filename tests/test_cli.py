@@ -74,6 +74,17 @@ class CliTests(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertIn("unknown tool", stderr)
             self.assertEqual(target.read_text(), "keep")
+            numbered = root / "bad-history.jsonl"
+            for payload in ({"tool": "history", "run_id": 1}, {"tool": "history", "limit": True}):
+                numbered.write_text(json.dumps({"text": "", "calls": [payload]}) + "\n")
+                code, _stdout, stderr = _run(
+                    main,
+                    ["--root", str(root), "--script", str(numbered), "nope"],
+                )
+                self.assertEqual(code, 2)
+                self.assertIn("unknown tool", stderr)
+                self.assertEqual(target.read_text(), "keep")
+            self.assertFalse((root / ".minion").exists())
 
     def test_console_script_runs_the_same_edit(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -353,6 +364,28 @@ class CliTests(unittest.TestCase):
             self.assertNotEqual(runs[0].run_id, runs[1].run_id)
             self.assertEqual(runs[0].status, "finished")
             self.assertEqual(runs[1].status, "finished")
+
+    def test_script_reads_source_and_history_without_writing(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            target = root / "a.txt"
+            target.write_text("keep")
+            before = target.read_bytes()
+            script = _write_script(
+                root,
+                [
+                    {"text": "", "calls": [{"tool": "source", "path": "loop.py"}]},
+                    {"text": "", "calls": [{"tool": "history"}]},
+                    {"text": "done", "calls": []},
+                ],
+            )
+            code, stdout, stderr = _run(main, ["--root", str(root), "--script", str(script), "inspect"])
+            self.assertEqual(code, 0, stderr)
+            self.assertEqual(stdout.strip(), "done")
+            self.assertEqual(target.read_bytes(), before)
+            recorded = _runs(root / ".minion" / "history.sqlite")[0]
+            tools = [step for step in recorded.steps if isinstance(step, ToolStep)]
+            self.assertEqual([(step.tool, step.ok) for step in tools], [("source", True), ("history", True)])
 
     def test_root_history_leaves_the_file_and_skips_the_run(self) -> None:
         with tempfile.TemporaryDirectory() as raw:

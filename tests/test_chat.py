@@ -12,7 +12,7 @@ from typing import Mapping
 from minion.boundary import Boundary
 from minion.chat import ChatModel, Frontier, LlamaCpp
 from minion.history import History, ModelFailure, RecordedRun, Usage
-from minion.loop import Edit, Exec, Message, ModelError, ModelTurn, Read, RunResult, run
+from minion.loop import Edit, Exec, HistoryRead, Message, ModelError, ModelTurn, Read, RunResult, Source, run
 
 
 class _Queue:
@@ -28,6 +28,11 @@ class _Queue:
 class _Raise:
     def post(self, url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> tuple[int, bytes]:
         raise OSError("raw-body-marker")
+
+
+class _Unused:
+    def post(self, url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> tuple[int, bytes]:
+        raise AssertionError(url)
 
 
 class _HeaderLeak:
@@ -157,6 +162,60 @@ class ChatTests(unittest.TestCase):
         )
         self.assertEqual(model.complete((Message("user", "task"),)), ModelTurn("used", ()))
         self.assertEqual(model.complete((Message("user", "task"),)), ModelTurn("", ()))
+
+    def test_source_and_history_round_trip(self) -> None:
+        calls = [
+            {"name": "source", "arguments": json.dumps({"path": "loop.py"})},
+            {"name": "history", "arguments": json.dumps({"run_id": "abc"})},
+            {"name": "history", "arguments": "{}"},
+        ]
+        transport = _Queue([(200, _response(None, calls)), (200, _response("done", None))])
+        model = ChatModel(LlamaCpp("http://127.0.0.1:9", "m"), transport)
+        opening = model.complete((Message("user", "task"),))
+        self.assertEqual(opening, ModelTurn("", (Source("loop.py"), HistoryRead("abc"), HistoryRead(""))))
+        model.complete(
+            (
+                Message("user", "task"),
+                Message("assistant", opening.text, opening.calls),
+                Message("tool", "ok source\nfile\n"),
+                Message("tool", "ok history\n{}"),
+                Message("tool", "ok history\n{}"),
+            )
+        )
+        sent = json.loads(transport.seen[1][2])
+        _assert_tools(self, sent)
+        replayed = sent["messages"][1]["tool_calls"]
+        self.assertEqual(replayed[0]["function"]["name"], "source")
+        self.assertEqual(json.loads(replayed[0]["function"]["arguments"]), {"path": "loop.py"})
+        self.assertEqual(replayed[1]["function"]["name"], "history")
+        self.assertEqual(
+            json.loads(replayed[1]["function"]["arguments"]),
+            {"run_id": "abc", "limit": 10, "offset": 0},
+        )
+        self.assertEqual(replayed[2]["function"]["name"], "history")
+        self.assertEqual(
+            json.loads(replayed[2]["function"]["arguments"]),
+            {"run_id": "", "limit": 10, "offset": 0},
+        )
+
+    def test_boolean_history_limit_is_invalid(self) -> None:
+        body = _response(None, [{"name": "history", "arguments": json.dumps({"limit": True})}])
+        model = ChatModel(LlamaCpp("http://127.0.0.1:9", "m"), _Queue([(200, body)]))
+        with self.assertRaises(ModelError) as caught:
+            model.complete((Message("user", "task"),))
+        self.assertEqual(str(caught.exception), "invalid tool call")
+
+    def test_non_string_history_run_id_is_invalid(self) -> None:
+        body = _response(None, [{"name": "history", "arguments": json.dumps({"run_id": 1})}])
+        model = ChatModel(LlamaCpp("http://127.0.0.1:9", "m"), _Queue([(200, body)]))
+        with self.assertRaises(ModelError) as caught:
+            model.complete((Message("user", "task"),))
+        self.assertEqual(str(caught.exception), "invalid tool call")
+
+    def test_unknown_replay_call_is_not_posted(self) -> None:
+        model = ChatModel(LlamaCpp("http://127.0.0.1:9", "m"), _Unused())
+        with self.assertRaises(TypeError):
+            model.complete((Message("assistant", "x", (object(),)),))
 
     def test_rejected_responses_leave_the_file_unchanged(self) -> None:
         marker = "raw-body-marker"
@@ -563,12 +622,19 @@ def _assert_tools(test: unittest.TestCase, payload: dict[str, object]) -> None:
     tools = payload["tools"]
     assert isinstance(tools, list)
     names = [tool["function"]["name"] for tool in tools]
-    test.assertEqual(names, ["read", "edit", "exec"])
+    test.assertEqual(names, ["read", "edit", "exec", "source", "history"])
     parameters = {tool["function"]["name"]: tool["function"]["parameters"] for tool in tools}
     test.assertEqual(parameters["read"]["required"], ["path"])
     test.assertEqual(parameters["read"]["properties"]["path"]["type"], "string")
     test.assertEqual(parameters["edit"]["required"], ["path", "old", "new"])
     test.assertEqual(parameters["exec"]["required"], ["command"])
+    test.assertEqual(parameters["history"]["required"], [])
+    test.assertEqual(parameters["history"]["properties"]["limit"]["type"], "integer")
+    test.assertEqual(parameters["history"]["properties"]["offset"]["type"], "integer")
     test.assertEqual(parameters["exec"]["properties"]["command"]["type"], "string")
     for field in parameters["edit"]["properties"].values():
         test.assertEqual(field["type"], "string")
+    test.assertEqual(parameters["source"]["required"], ["path"])
+    test.assertEqual(parameters["source"]["properties"]["path"]["type"], "string")
+    test.assertEqual(parameters["history"]["required"], [])
+    test.assertEqual(parameters["history"]["properties"]["run_id"]["type"], "string")

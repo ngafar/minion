@@ -5,7 +5,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from minion.boundary import Boundary, BoundaryError
+import minion.boundary as boundary_module
+from minion.boundary import Boundary, BoundaryError, resolve_package_read
 
 
 class BoundaryTests(unittest.TestCase):
@@ -85,6 +86,29 @@ class BoundaryTests(unittest.TestCase):
             boundary.resolve_write(str(source))
         self.assertEqual(source.read_bytes(), original)
         self.assertIn(package, boundary.protected)
+
+    def test_package_read_stays_inside_the_package_root(self) -> None:
+        self.assertEqual(resolve_package_read("boundary.py"), Path(boundary_module.__file__).resolve())
+        with tempfile.TemporaryDirectory() as raw:
+            parent = Path(raw)
+            root = parent / "pkg"
+            root.mkdir()
+            inside = root / "loop.py"
+            inside.write_text("def run(\n")
+            outside = parent / "pyproject.toml"
+            outside.write_text("[project]\n")
+            link = root / "leak.toml"
+            link.symlink_to(outside)
+            self.assertEqual(resolve_package_read("loop.py", root), inside.resolve())
+            self.assertEqual(resolve_package_read(str(inside), root), inside.resolve())
+            self.assertEqual(resolve_package_read(".", root), root.resolve())
+            with self.assertRaises(BoundaryError) as escaped:
+                resolve_package_read("../" + outside.name, root)
+            self.assertIn("outside the package", str(escaped.exception))
+            with self.assertRaises(BoundaryError) as leaked:
+                resolve_package_read("leak.toml", root)
+            self.assertIn("outside the package", str(leaked.exception))
+            self.assertNotIn("[project]", str(leaked.exception))
 
 
 if __name__ == "__main__":

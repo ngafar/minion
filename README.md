@@ -1,6 +1,6 @@
 # minion
 
-`minion` runs a coding agent in a workspace. It reads a file, replaces one exact string, and runs a shell command. You can pass a script of turns, a local llama.cpp server, or a frontier model.
+`minion` runs a coding agent in a workspace. It reads a file, replaces one exact string, and runs a shell command. It can also read a path inside its package and its own run log. You can pass a script of turns, a local llama.cpp server, or a frontier model.
 
 ## Run a scripted task
 
@@ -15,13 +15,15 @@ Each line of the script is one model turn.
 {"text": "done", "calls": []}
 ```
 
-A call is `read`, `edit`, or `exec`. `edit` has `path`, `old`, and `new`. `exec` has `command`.
+A call is `read`, `edit`, `exec`, `source`, or `history`. `edit` has `path`, `old`, and `new`. `exec` has `command`.
+
+`source` reads a path inside the minion package and cannot leave it. A directory lists its names. `history` takes an optional `run_id` and no path. With no `run_id` it lists the 10 most recent runs. `limit` and `offset` page that list. `limit` must be from 1 to 50. Pass `run_id` to read that run's steps, paged by the same `limit` and `offset`. The record includes per-call and total `prompt_tokens`, `completion_tokens`, and `cached_tokens`. It has no price. `source` and `history` are read-only.
 
 End the script with a turn that has no calls. If the script runs out before that turn, `minion` exits with status 1.
 
 Do not pass `--model` with `--script`.
 
-The agent can read any path inside the workspace. It cannot write outside the workspace. It cannot write the `minion` package or a path you pass with `--protected`.
+The agent can read any path inside the workspace. It cannot write outside the workspace. It cannot write the `minion` package, the history file, or a path you pass with `--protected`.
 
 ## Run against llama.cpp
 
@@ -54,6 +56,10 @@ The record holds the task, the model id, the source, each model call and tool st
 Token counts come from the usage object on that call. `prompt_tokens` and `completion_tokens` are that call's input and output. `prompt_tokens_details.cached_tokens` is stored on its own when the provider sends it. A missing cache field stays empty. A reported zero stays zero. A script records empty usage.
 
 A turn that is cut short, filtered, or refused still stores usage when the response includes it, and it does not run tools. The run's token totals include those calls. If any model call has no usage, the run totals stay empty. The calls that did report usage still keep their own counts.
+
+`history` returns the 10 most recent runs unless you pass `limit` and `offset`. The runs on a page stay in the order they happened. A `run_id` reads that run alone. `limit` and `offset` then select its steps. `step_count` is the number of steps in the run. `step_offset` is the first step in the response. A task, model text, error, or tool argument longer than 4096 characters is cut in the response, and that object has `"truncated": true`. The log keeps the full text.
+
+A later run can read earlier runs in the same log. A frontier model that calls `history` receives those records, including a task that a local model ran. The result can include source, edits, commands, and earlier model text. Calling `history` sends that text to the model that asked for it.
 
 ## Tests
 

@@ -7,8 +7,8 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Mapping, Protocol
 
-from minion.history import Usage
-from minion.loop import Call, Edit, Exec, Message, ModelError, ModelTurn, Read
+from minion.history import PAGE_DEFAULT, Usage
+from minion.loop import Call, Edit, Exec, HistoryRead, Message, ModelError, ModelTurn, Read, Source
 
 _TOOLS = [
     {
@@ -45,6 +45,32 @@ _TOOLS = [
                 "type": "object",
                 "properties": {"command": {"type": "string"}},
                 "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "source",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "history",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "run_id": {"type": "string"},
+                    "limit": {"type": "integer"},
+                    "offset": {"type": "integer"},
+                },
+                "required": [],
             },
         },
     },
@@ -183,12 +209,18 @@ def _history(messages: tuple[Message, ...]) -> list[dict[str, object]]:
     return encoded
 
 
-def _function(call: Call) -> tuple[str, dict[str, str]]:
+def _function(call: Call) -> tuple[str, dict[str, object]]:
     if isinstance(call, Read):
         return "read", {"path": call.path}
     if isinstance(call, Edit):
         return "edit", {"path": call.path, "old": call.old, "new": call.new}
-    return "exec", {"command": call.command}
+    if isinstance(call, Exec):
+        return "exec", {"command": call.command}
+    if isinstance(call, Source):
+        return "source", {"path": call.path}
+    if isinstance(call, HistoryRead):
+        return "history", {"run_id": call.run_id, "limit": call.limit, "offset": call.offset}
+    raise TypeError(type(call).__name__)
 
 
 def _turn(payload: object) -> ModelTurn:
@@ -277,6 +309,14 @@ def _call(item: object) -> Call:
         return Edit(arguments["path"], arguments["old"], arguments["new"])
     if name == "exec" and isinstance(arguments.get("command"), str):
         return Exec(arguments["command"])
+    if name == "source" and isinstance(arguments.get("path"), str):
+        return Source(arguments["path"])
+    if name == "history":
+        run_id = arguments.get("run_id", "")
+        limit = arguments.get("limit", PAGE_DEFAULT)
+        offset = arguments.get("offset", 0)
+        if isinstance(run_id, str) and type(limit) is int and type(offset) is int:
+            return HistoryRead(run_id, limit, offset)
     raise ModelError("invalid tool call")
 
 
