@@ -7,6 +7,7 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Mapping, Protocol
 
+from minion.history import Usage
 from minion.loop import Call, Edit, Exec, Message, ModelError, ModelTurn, Read
 
 _TOOLS = [
@@ -202,8 +203,12 @@ def _turn(payload: object) -> ModelTurn:
     message = first.get("message")
     if not isinstance(message, dict):
         raise ModelError("response has no choices")
-    _check_stop(first, message)
-    return ModelTurn(_text(message), _calls(message))
+    usage = _usage(payload)
+    try:
+        _check_stop(first, message)
+        return ModelTurn(_text(message), _calls(message), usage)
+    except ModelError as exc:
+        raise ModelError(str(exc), usage) from None
 
 
 def _check_stop(choice: Mapping[str, object], message: Mapping[str, object]) -> None:
@@ -215,6 +220,29 @@ def _check_stop(choice: Mapping[str, object], message: Mapping[str, object]) -> 
     refusal = message.get("refusal")
     if isinstance(refusal, str) and refusal != "":
         raise ModelError("model refused the turn")
+
+
+def _usage(payload: Mapping[str, object]) -> Usage | None:
+    raw = payload.get("usage")
+    if not isinstance(raw, dict):
+        return None
+    prompt = raw.get("prompt_tokens")
+    completion = raw.get("completion_tokens")
+    if type(prompt) is not int or prompt < 0:
+        return None
+    if type(completion) is not int or completion < 0:
+        return None
+    return Usage(prompt, completion, _cached(raw))
+
+
+def _cached(raw: Mapping[str, object]) -> int | None:
+    details = raw.get("prompt_tokens_details")
+    if not isinstance(details, dict) or "cached_tokens" not in details:
+        return None
+    cached = details.get("cached_tokens")
+    if type(cached) is not int or cached < 0:
+        return None
+    return cached
 
 
 def _text(message: Mapping[str, object]) -> str:

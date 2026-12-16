@@ -41,6 +41,20 @@ MINION_API_KEY=KEY uv run minion --root . --frontier https://api.openai.com --mo
 
 `minion` posts each turn to `{base}/v1/chat/completions`. `{base}` is the `--frontier` URL. The request includes the `--model` id.
 
+## History
+
+A run is written to `.minion/history.sqlite` under `--root`. `minion` protects `.minion`, so the agent cannot write the log.
+
+The log can contain the task, model responses, source code, and tool arguments. Add `.minion/` to the `.gitignore` of a repository you run `minion` in. `minion` does not edit that file for you.
+
+`--history` sets the path. A relative path is under `--root` and must still be inside the workspace after resolution. An absolute path may sit outside the workspace.
+
+The record holds the task, the model id, the source, each model call and tool step, and the status. Latency is in milliseconds. Status is `finished`, `incomplete`, or `max_steps`.
+
+Token counts come from the usage object on that call. `prompt_tokens` and `completion_tokens` are that call's input and output. `prompt_tokens_details.cached_tokens` is stored on its own when the provider sends it. A missing cache field stays empty. A reported zero stays zero. A script records empty usage.
+
+A turn that is cut short, filtered, or refused still stores usage when the response includes it, and it does not run tools. The run's token totals include those calls. If any model call has no usage, the run totals stay empty. The calls that did report usage still keep their own counts.
+
 ## Tests
 
 A test run does not need a key.

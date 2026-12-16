@@ -3,11 +3,14 @@ from __future__ import annotations
 import os
 import stat
 import tempfile
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
 from minion.boundary import Boundary, BoundaryError
+from minion.history import CallRecord, History, Usage
 from minion.sandbox import run_command
 
 SYSTEM = (
@@ -44,6 +47,7 @@ Call = Read | Edit | Exec
 class ModelTurn:
     text: str
     calls: tuple[Call, ...]
+    usage: Usage | None = None
 
 
 @dataclass(frozen=True)
@@ -58,7 +62,9 @@ class ModelStopped(Exception):
 
 
 class ModelError(Exception):
-    pass
+    def __init__(self, message: str, usage: Usage | None = None) -> None:
+        super().__init__(message)
+        self.usage = usage
 
 
 @dataclass(frozen=True)
@@ -78,21 +84,66 @@ def run(
     task: str,
     max_steps: int = 16,
     timeout: float = 30,
+    history: History | None = None,
+    clock: Callable[[], float] | None = None,
+    model_name: str = "",
+    source: str = "",
 ) -> RunResult:
     if max_steps < 1:
         raise ValueError("max_steps must be at least 1")
+    tick = None
+    run_id = ""
+    started_run = 0.0
+    if history is not None:
+        tick = time.perf_counter if clock is None else clock
+        run_id = history.start(task, model_name, source)
+        started_run = tick()
     messages = [Message("system", SYSTEM), Message("user", task)]
     for _ in range(max_steps):
+        started = tick() if tick is not None else 0.0
         try:
             turn = model.complete(tuple(messages))
         except (ModelStopped, ModelError) as exc:
-            return RunResult("incomplete", str(exc), tuple(messages))
+            text = str(exc)
+            if history is not None and tick is not None:
+                usage = exc.usage if isinstance(exc, ModelError) else None
+                history.model_failed(run_id, _millis(tick, started), text, usage)
+                history.finish(run_id, "incomplete", text, _millis(tick, started_run))
+            return RunResult("incomplete", text, tuple(messages))
+        if history is not None and tick is not None:
+            history.model_turn(
+                run_id,
+                _millis(tick, started),
+                turn.usage,
+                turn.text,
+                tuple(_call_record(call) for call in turn.calls),
+            )
         messages.append(Message("assistant", turn.text, turn.calls))
         if not turn.calls:
+            if history is not None and tick is not None:
+                history.finish(run_id, "finished", turn.text, _millis(tick, started_run))
             return RunResult("finished", turn.text, tuple(messages))
         for call in turn.calls:
-            messages.append(Message("tool", _dispatch(boundary, call, timeout)))
+            started_tool = tick() if tick is not None else 0.0
+            output = _dispatch(boundary, call, timeout)
+            if history is not None and tick is not None:
+                history.tool_result(run_id, _tool_name(call), output.startswith("ok "), _millis(tick, started_tool))
+            messages.append(Message("tool", output))
+    if history is not None and tick is not None:
+        history.finish(run_id, "max_steps", "", _millis(tick, started_run))
     return RunResult("max_steps", "", tuple(messages))
+
+
+def _millis(clock: Callable[[], float], started: float) -> int:
+    return max(0, int((clock() - started) * 1000))
+
+
+def _call_record(call: Call) -> CallRecord:
+    if isinstance(call, Read):
+        return CallRecord("read", (("path", call.path),))
+    if isinstance(call, Edit):
+        return CallRecord("edit", (("path", call.path), ("old", call.old), ("new", call.new)))
+    return CallRecord("exec", (("command", call.command),))
 
 
 def _tool_name(call: Call) -> str:
