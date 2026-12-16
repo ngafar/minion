@@ -890,6 +890,104 @@ class LoopTests(unittest.TestCase):
             finally:
                 recorded.close()
 
+    def test_one_history_step_stays_within_32_kib(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            history = History(root / "history.sqlite")
+            try:
+                run_id = history.start("fat", "m", "script")
+                chunk = "a" * 4096
+                calls = tuple(
+                    CallRecord("edit", (("path", "f.txt"), ("old", chunk), ("new", chunk)))
+                    for _ in range(20)
+                )
+                history.model_turn(run_id, 1, Usage(1, 1, 0), "go", calls)
+                history.finish(run_id, "finished", "done", 1)
+                wide = ""
+                for _ in range(10):
+                    wide = history.start("b" * 4096, "m", "script")
+                    history.finish(wide, "finished", "ok", 1)
+                result = run(
+                    Script(
+                        [
+                            ModelTurn("", (HistoryRead(run_id, 1, 0), HistoryRead(""))),
+                            ModelTurn("done", ()),
+                        ]
+                    ),
+                    Boundary.create(root),
+                    "look",
+                    history=history,
+                    source="script",
+                )
+                stored = next(item for item in history.runs() if item.run_id == run_id)
+                stored_wide = next(item for item in history.runs() if item.run_id == wide)
+            finally:
+                history.close()
+            self.assertEqual(result.status, "finished")
+            tools = [message.content for message in result.messages if message.role == "tool"]
+            body = tools[0].split("\n", 1)[1]
+            self.assertLessEqual(len(body.encode()), 32 * 1024)
+            detail = json.loads(body)
+            self.assertTrue(detail["truncated"])
+            self.assertEqual(detail["run_id"], run_id)
+            self.assertEqual(detail["step_count"], 1)
+            self.assertEqual(len(detail["steps"]), 1)
+            self.assertEqual(len(detail["steps"][0]["calls"]), 20)
+            for call in detail["steps"][0]["calls"]:
+                args = dict(call["args"])
+                self.assertTrue(chunk.startswith(args["old"]))
+                self.assertTrue(chunk.startswith(args["new"]))
+                self.assertLess(len(args["new"]), 4096)
+                self.assertGreater(len(args["new"]), 0)
+            self.assertEqual(len(stored.steps[0].calls), 20)
+            self.assertEqual(stored.steps[0].calls[0].args[2][1], chunk)
+            listed = tools[1].split("\n", 1)[1]
+            self.assertLessEqual(len(listed.encode()), 32 * 1024)
+            page = json.loads(listed)
+            self.assertTrue(page["truncated"])
+            shown = next(item for item in page["runs"] if item["run_id"] == wide)
+            self.assertTrue(("b" * 4096).startswith(shown["task"]))
+            self.assertLess(len(shown["task"]), 4096)
+            self.assertEqual(stored_wide.task, "b" * 4096)
+
+    def test_huge_history_offset_is_a_tool_error_and_the_run_finishes(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            history = History(root / "history.sqlite")
+            try:
+                result = run(
+                    Script(
+                        [
+                            ModelTurn(
+                                "",
+                                (
+                                    HistoryRead("", 10, 2**63),
+                                    HistoryRead("missing", 1, 2**63),
+                                    HistoryRead("", 10, 2**63 - 1),
+                                ),
+                            ),
+                            ModelTurn("continued", ()),
+                        ]
+                    ),
+                    Boundary.create(root),
+                    "offset",
+                    history=history,
+                    source="script",
+                )
+                self.assertEqual(result.status, "finished")
+                self.assertEqual(result.final, "continued")
+                tools = [message.content for message in result.messages if message.role == "tool"]
+                self.assertEqual(tools[0], "error history\noffset is too large")
+                self.assertEqual(tools[1], "error history\noffset is too large")
+                self.assertEqual(tools[2], 'ok history\n{"runs":[]}')
+            finally:
+                history.close()
+            recorded = History(root / "history.sqlite")
+            try:
+                self.assertEqual(recorded.runs()[-1].status, "finished")
+            finally:
+                recorded.close()
+
     def test_unknown_call_raises(self) -> None:
         class Odd:
             def complete(self, _messages: tuple[object, ...]) -> ModelTurn:
