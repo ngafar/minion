@@ -365,3 +365,49 @@ def _maybe_int(payload: dict[str, object], key: str) -> int | None:
     if type(value) is not int:
         raise ValueError("invalid event payload")
     return value
+
+
+def render_history(runs: tuple[RecordedRun, ...], run_id: str) -> str:
+    if run_id == "":
+        payload: object = {"runs": [_summary(run) for run in runs]}
+    else:
+        chosen = next((run for run in runs if run.run_id == run_id), None)
+        if chosen is None:
+            raise ValueError("unknown run")
+        payload = {**_summary(chosen), "steps": [_render_step(step) for step in chosen.steps]}
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def _summary(run: RecordedRun) -> dict[str, object]:
+    return {
+        "run_id": run.run_id,
+        "task": run.task,
+        "model": run.model,
+        "source": run.source,
+        "status": run.status,
+        "latency_ms": run.latency_ms,
+        "prompt_tokens": run.prompt_tokens,
+        "completion_tokens": run.completion_tokens,
+        "cached_tokens": run.cached_tokens,
+    }
+
+
+def _render_step(step: Step) -> dict[str, object]:
+    if isinstance(step, ModelStep):
+        return {
+            "kind": "model",
+            "latency_ms": step.latency_ms,
+            "text": step.text,
+            **_token_fields(step.usage),
+            "calls": [{"tool": call.tool, "args": call.args} for call in step.calls],
+        }
+    if isinstance(step, ToolStep):
+        return {"kind": "tool", "tool": step.tool, "ok": step.ok, "latency_ms": step.latency_ms}
+    if isinstance(step, ModelFailure):
+        return {
+            "kind": "model_failed",
+            "latency_ms": step.latency_ms,
+            "error": step.error,
+            **_token_fields(step.usage),
+        }
+    raise TypeError(type(step).__name__)

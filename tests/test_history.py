@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -15,6 +16,7 @@ from minion.history import (
     RecordedRun,
     ToolStep,
     Usage,
+    render_history,
 )
 from minion.loop import ModelError, ModelStopped, ModelTurn, Read, run
 
@@ -383,9 +385,120 @@ class RunHistoryTests(unittest.TestCase):
             self.assertTrue(recorded.steps[1].ok)
 
 
+class RenderHistoryTests(unittest.TestCase):
+    def test_list_omits_steps_and_detail_includes_each_kind(self) -> None:
+        task = "caf\u00e9"
+        finished = RecordedRun(
+            "run-1",
+            task,
+            "model",
+            "script",
+            "finished",
+            "hello",
+            9,
+            4,
+            5,
+            0,
+            (
+                ModelStep(5, Usage(3, 4, 0), "hello", (CallRecord("read", (("path", "a.txt"),)),)),
+                ToolStep("read", True, 2),
+                ModelFailure(7, "boom", Usage(1, 1, None)),
+            ),
+        )
+        open_run = RecordedRun("run-2", "open", "m", "llama", None, "", None, None, None, None, ())
+        listed_raw = render_history((finished, open_run), "")
+        detail_raw = render_history((finished, open_run), "run-1")
+        self.assertNotIn(" ", listed_raw)
+        self.assertNotIn(" ", detail_raw)
+        self.assertIn(task, listed_raw)
+        self.assertNotIn("\\u00e9", listed_raw)
+        listed = json.loads(listed_raw)
+        detail = json.loads(detail_raw)
+        self.assertEqual(
+            listed,
+            {
+                "runs": [
+                    {
+                        "run_id": "run-1",
+                        "task": task,
+                        "model": "model",
+                        "source": "script",
+                        "status": "finished",
+                        "latency_ms": 9,
+                        "prompt_tokens": 4,
+                        "completion_tokens": 5,
+                        "cached_tokens": 0,
+                    },
+                    {
+                        "run_id": "run-2",
+                        "task": "open",
+                        "model": "m",
+                        "source": "llama",
+                        "status": None,
+                        "latency_ms": None,
+                        "prompt_tokens": None,
+                        "completion_tokens": None,
+                        "cached_tokens": None,
+                    },
+                ]
+            },
+        )
+        self.assertEqual(
+            detail,
+            {
+                "run_id": "run-1",
+                "task": task,
+                "model": "model",
+                "source": "script",
+                "status": "finished",
+                "latency_ms": 9,
+                "prompt_tokens": 4,
+                "completion_tokens": 5,
+                "cached_tokens": 0,
+                "steps": [
+                    {
+                        "kind": "model",
+                        "latency_ms": 5,
+                        "text": "hello",
+                        "prompt_tokens": 3,
+                        "completion_tokens": 4,
+                        "cached_tokens": 0,
+                        "calls": [{"tool": "read", "args": [["path", "a.txt"]]}],
+                    },
+                    {"kind": "tool", "tool": "read", "ok": True, "latency_ms": 2},
+                    {
+                        "kind": "model_failed",
+                        "latency_ms": 7,
+                        "error": "boom",
+                        "prompt_tokens": 1,
+                        "completion_tokens": 1,
+                        "cached_tokens": None,
+                    },
+                ],
+            },
+        )
+        with self.assertRaises(ValueError) as caught:
+            render_history((finished,), "missing")
+        self.assertEqual(str(caught.exception), "unknown run")
+        for key in _keys(listed) + _keys(detail):
+            self.assertNotIn(key.lower(), {"cost", "price", "dollars", "usd"})
+
+
 class _Done:
     def complete(self, _messages: tuple[object, ...]) -> ModelTurn:
         return ModelTurn("done", ())
+
+
+def _keys(value: object) -> list[str]:
+    found: list[str] = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            found.append(str(key))
+            found.extend(_keys(item))
+    elif isinstance(value, list):
+        for item in value:
+            found.extend(_keys(item))
+    return found
 
 
 def _runs(path: Path) -> tuple[RecordedRun, ...]:
