@@ -1,2 +1,96 @@
-def main() -> None:
-    print("Hello from minion!")
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+
+class _Script:
+    def __init__(self, turns: tuple[ModelTurn, ...]) -> None:
+        self._turns = turns
+        self._index = 0
+
+    def complete(self, _messages: tuple[object, ...]) -> ModelTurn:
+        from minion.loop import ModelTurn
+
+        if self._index >= len(self._turns):
+            return ModelTurn("script ended", ())
+        turn = self._turns[self._index]
+        self._index += 1
+        return turn
+
+
+def main(argv: list[str] | None = None) -> int:
+    from minion.boundary import Boundary, BoundaryError
+    from minion.loop import run
+
+    parser = argparse.ArgumentParser(prog="minion")
+    parser.add_argument("--root", type=Path)
+    parser.add_argument("--protected", type=Path, action="append", default=[])
+    parser.add_argument("--max-steps", type=int, default=16)
+    parser.add_argument("--timeout", type=float, default=30)
+    parser.add_argument("--script", type=Path)
+    parser.add_argument("task", nargs="?")
+    args = parser.parse_args(argv)
+    if args.root is None or args.script is None or args.task is None:
+        parser.print_usage(sys.stderr)
+        return 2
+    protected: list[Path] = []
+    for path in args.protected:
+        protected.append(path if path.is_absolute() else args.root / path)
+    try:
+        boundary = Boundary.create(args.root, tuple(protected))
+        model = _load_script(args.script)
+        result = run(
+            model,
+            boundary,
+            args.task,
+            max_steps=args.max_steps,
+            timeout=args.timeout,
+        )
+    except (BoundaryError, ValueError, OSError) as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    print(result.final)
+    return 0 if result.status == "finished" else 1
+
+
+def _load_script(path: Path) -> _Script:
+    turns: list[ModelTurn] = []
+    for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            payload = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"line {line_number} is not valid JSON") from exc
+        turns.append(_parse_turn(payload))
+    return _Script(tuple(turns))
+
+
+def _parse_turn(payload: object) -> ModelTurn:
+    from minion.loop import ModelTurn
+
+    if not isinstance(payload, dict):
+        raise ValueError("a turn must be a JSON object")
+    text = payload.get("text", "")
+    calls = payload.get("calls", [])
+    if not isinstance(text, str) or not isinstance(calls, list):
+        raise ValueError("a turn needs text and calls")
+    return ModelTurn(text, tuple(_parse_call(item) for item in calls))
+
+
+def _parse_call(item: object) -> Read | Edit | Exec:
+    from minion.loop import Edit, Exec, Read
+
+    if not isinstance(item, dict):
+        raise ValueError("a call must be a JSON object")
+    tool = item.get("tool")
+    if tool == "read" and isinstance(item.get("path"), str):
+        return Read(item["path"])
+    if tool == "edit" and all(isinstance(item.get(key), str) for key in ("path", "old", "new")):
+        return Edit(item["path"], item["old"], item["new"])
+    if tool == "exec" and isinstance(item.get("command"), str):
+        return Exec(item["command"])
+    raise ValueError(f"unknown tool {tool}")

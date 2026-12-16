@@ -1,7 +1,7 @@
 [project]
 name = "minion"
 version = "0.1.0"
-description = "Add your description here"
+description = "Coding agent loop that reads, edits, and executes inside a workspace boundary."
 readme = "README.md"
 authors = [
     { name = "Nawaz Gafar", email = "gafar.nawaz@gmail.com" }
