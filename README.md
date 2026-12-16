@@ -1,6 +1,6 @@
 # minion
 
-`minion` runs a coding agent in a workspace. It reads a file, replaces one exact string, and runs a shell command. You can pass a script of turns, a local llama.cpp server, or a frontier model.
+`minion` runs a coding agent in a workspace. It reads a file, replaces one exact string, and runs a shell command. It can also read a path inside its package and its own run log. You can pass a script of turns, a local llama.cpp server, or a frontier model.
 
 ## Run a scripted task
 
@@ -15,13 +15,15 @@ Each line of the script is one model turn.
 {"text": "done", "calls": []}
 ```
 
-A call is `read`, `edit`, or `exec`. `edit` has `path`, `old`, and `new`. `exec` has `command`.
+A call is `read`, `edit`, `exec`, `source`, or `history`. `edit` has `path`, `old`, and `new`. `exec` has `command`.
+
+`source` reads a path inside the minion package and cannot leave it. A directory lists its names. `history` takes an optional `run_id` and no path. It lists runs, or one run's steps, with per-call and total `prompt_tokens`, `completion_tokens`, and `cached_tokens`. It has no price. `source` and `history` are read-only.
 
 End the script with a turn that has no calls. If the script runs out before that turn, `minion` exits with status 1.
 
 Do not pass `--model` with `--script`.
 
-The agent can read any path inside the workspace. It cannot write outside the workspace. It cannot write the `minion` package or a path you pass with `--protected`.
+The agent can read any path inside the workspace. It cannot write outside the workspace. It cannot write the `minion` package, the history file, or a path you pass with `--protected`.
 
 ## Run against llama.cpp
 

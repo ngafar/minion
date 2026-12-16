@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import os
+import sqlite3
 import stat
 import subprocess
 import tempfile
@@ -8,8 +10,10 @@ import time
 import unittest
 from pathlib import Path
 
+import minion.boundary as boundary_module
 from minion.boundary import Boundary
-from minion.loop import Edit, Exec, Message, ModelStopped, ModelTurn, Read, run
+from minion.history import CallRecord, History, ToolStep, Usage
+from minion.loop import Edit, Exec, HistoryRead, Message, ModelStopped, ModelTurn, Read, Source, run
 from minion.sandbox import _capture
 
 
@@ -512,6 +516,229 @@ class LoopTests(unittest.TestCase):
             tool = _tool(result.messages, "exec")
             self.assertTrue(tool.startswith("error exec"))
             self.assertIn("exit 124", tool)
+
+    def test_source_reads_the_package_and_does_not_write(self) -> None:
+        package = Path(boundary_module.__file__).resolve().parent
+        loop_py = package / "loop.py"
+        original = loop_py.read_bytes()
+        pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+        self.assertIn("[project]", pyproject.read_text(encoding="utf-8"))
+        try:
+            with tempfile.TemporaryDirectory() as raw:
+                root = Path(raw)
+                marker = root / "keep.txt"
+                marker.write_text("keep")
+                result = run(
+                    Script(
+                        [
+                            ModelTurn(
+                                "",
+                                (
+                                    Source("loop.py"),
+                                    Source("."),
+                                    Source("../pyproject.toml"),
+                                    Source(str(pyproject)),
+                                    Source("no-such-file"),
+                                ),
+                            ),
+                            ModelTurn("", (Edit(str(loop_py), "def run(", "def broken("),)),
+                            ModelTurn("done", ()),
+                        ]
+                    ),
+                    Boundary.create(root),
+                    "inspect",
+                )
+                self.assertEqual(result.status, "finished")
+                self.assertEqual(result.messages[0].content, _PROMPT)
+                tools = [message.content for message in result.messages if message.role == "tool"]
+                self.assertTrue(tools[0].startswith("ok source\nfile\n"))
+                self.assertIn("def run(", tools[0])
+                self.assertTrue(tools[1].startswith("ok source\ndirectory\n"))
+                self.assertEqual(tools[1].splitlines()[2:], sorted(item.name for item in package.iterdir()))
+                self.assertIn("loop.py", tools[1].splitlines())
+                self.assertNotIn("def run(", tools[1])
+                self.assertTrue(tools[2].startswith("error source"))
+                self.assertIn("outside the package", tools[2])
+                self.assertNotIn("[project]", tools[2])
+                self.assertTrue(tools[3].startswith("error source"))
+                self.assertNotIn("[project]", tools[3])
+                self.assertEqual(tools[4], "error source\nno-such-file is not a file")
+                self.assertTrue(tools[5].startswith("error edit"))
+                self.assertEqual(loop_py.read_bytes(), original)
+                self.assertEqual(marker.read_text(), "keep")
+        finally:
+            if loop_py.read_bytes() != original:
+                loop_py.write_bytes(original)
+
+    def test_source_binary_is_not_text(self) -> None:
+        package = Path(boundary_module.__file__).resolve().parent
+        blob = package / "not-text.bin"
+        blob.write_bytes(b"\xff\xfe")
+        try:
+            with tempfile.TemporaryDirectory() as raw:
+                result = run(
+                    Script(
+                        [
+                            ModelTurn("", (Source("not-text.bin"),)),
+                            ModelTurn("done", ()),
+                        ]
+                    ),
+                    Boundary.create(Path(raw)),
+                    "binary",
+                )
+            tool = _tool(result.messages, "source")
+            self.assertTrue(tool.startswith("error source"))
+            self.assertIn("is not text", tool)
+            self.assertNotIn("\xff", tool)
+            self.assertEqual(blob.read_bytes(), b"\xff\xfe")
+        finally:
+            blob.unlink(missing_ok=True)
+
+    def test_history_reads_the_attached_log(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            marker = root / "keep.txt"
+            marker.write_text("keep")
+            history = History(root / "history.sqlite")
+            try:
+                prior = history.start("prior", "model-a", "script")
+                history.model_turn(
+                    prior,
+                    3,
+                    Usage(1, 2, 0),
+                    "did",
+                    (CallRecord("read", (("path", "keep.txt"),)),),
+                )
+                history.tool_result(prior, "read", True, 1)
+                history.model_failed(prior, 2, "boom", Usage(4, 5, None))
+                history.finish(prior, "finished", "did", 6)
+                result = run(
+                    Script(
+                        [
+                            ModelTurn("", (HistoryRead(""), HistoryRead(prior), HistoryRead("missing"))),
+                            ModelTurn("done", ()),
+                        ]
+                    ),
+                    Boundary.create(root),
+                    "look back",
+                    history=history,
+                    model_name="m",
+                    source="script",
+                )
+                self.assertEqual(result.status, "finished")
+                tools = [message.content for message in result.messages if message.role == "tool"]
+                self.assertTrue(tools[0].startswith("ok history\n"))
+                listed = json.loads(tools[0].split("\n", 1)[1])
+                runs = listed["runs"]
+                self.assertEqual(len(runs), 2)
+                self.assertEqual(runs[0]["run_id"], prior)
+                self.assertEqual(runs[0]["status"], "finished")
+                self.assertIsNone(runs[1]["status"])
+                self.assertEqual(runs[1]["task"], "look back")
+                self.assertEqual(runs[1]["model"], "m")
+                self.assertEqual(runs[1]["source"], "script")
+                self.assertIsNone(runs[1]["prompt_tokens"])
+                self.assertIsNone(runs[1]["cached_tokens"])
+                for item in runs:
+                    self.assertNotIn("steps", item)
+                detail = json.loads(tools[1].split("\n", 1)[1])
+                self.assertEqual(detail["run_id"], prior)
+                self.assertNotIn("runs", detail)
+                self.assertEqual([step["kind"] for step in detail["steps"]], ["model", "tool", "model_failed"])
+                self.assertEqual(detail["steps"][0]["cached_tokens"], 0)
+                self.assertIsNone(detail["steps"][2]["cached_tokens"])
+                self.assertEqual(tools[2], "error history\nunknown run")
+                self.assertEqual(marker.read_text(), "keep")
+                current = next(item for item in history.runs() if item.task == "look back")
+                self.assertEqual(
+                    current.steps[0].calls,
+                    (
+                        CallRecord("history", (("run_id", ""),)),
+                        CallRecord("history", (("run_id", prior),)),
+                        CallRecord("history", (("run_id", "missing"),)),
+                    ),
+                )
+                recorded_tools = [step for step in current.steps if isinstance(step, ToolStep)]
+                self.assertEqual(
+                    [(step.tool, step.ok) for step in recorded_tools],
+                    [("history", True), ("history", True), ("history", False)],
+                )
+            finally:
+                history.close()
+
+    def test_history_without_a_log_is_not_recording(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            result = run(
+                Script(
+                    [
+                        ModelTurn("", (HistoryRead(""),)),
+                        ModelTurn("done", ()),
+                    ]
+                ),
+                Boundary.create(Path(raw)),
+                "task",
+            )
+            self.assertEqual(_tool(result.messages, "history"), "error history\nhistory is not recording")
+
+    def test_bad_history_payload_is_tool_error_text(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            path = root / "history.sqlite"
+            setup = History(path)
+            try:
+                setup.start("prior", "m", "script")
+            finally:
+                setup.close()
+            with sqlite3.connect(path) as conn:
+                conn.execute("UPDATE events SET payload = ? WHERE kind = 'run_started'", ("[]",))
+            conn.close()
+            history = History(path)
+            try:
+                result = run(
+                    Script(
+                        [
+                            ModelTurn("", (HistoryRead(""),)),
+                            ModelTurn("done", ()),
+                        ]
+                    ),
+                    Boundary.create(root),
+                    "task",
+                    history=history,
+                    source="script",
+                )
+            finally:
+                history.close()
+            self.assertEqual(result.status, "finished")
+            self.assertEqual(_tool(result.messages, "history"), "error history\ninvalid event payload")
+
+    def test_unknown_call_raises(self) -> None:
+        class Odd:
+            def complete(self, _messages: tuple[object, ...]) -> ModelTurn:
+                return ModelTurn("", (object(),))
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            with self.assertRaises(TypeError):
+                run(Odd(), Boundary.create(root), "task")
+            history = History(root / "history.sqlite")
+            try:
+                with self.assertRaises(TypeError):
+                    run(Odd(), Boundary.create(root), "task", history=history, source="script")
+            finally:
+                history.close()
+
+
+_PROMPT = (
+    "You are a coding agent. The workspace is the current directory. "
+    "Use read, edit, exec, source, and history. read takes a path. "
+    "edit replaces one exact occurrence of old with new in a file. "
+    "exec runs a shell command in the workspace. "
+    "source reads a path inside the minion package. A directory lists its names. "
+    "history reads this run log. Pass run_id to include that run's steps. "
+    "Paths outside the workspace and protected paths cannot be written. "
+    "source and history do not write. "
+    "When the task is done, reply with no tool call."
+)
 
 
 def _tool(messages: tuple[object, ...], name: str) -> str:
