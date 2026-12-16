@@ -1,6 +1,6 @@
 # minion
 
-`minion` runs a coding agent in a workspace. This build reads a file, replaces one exact string, and runs a shell command. It does not call a model. You pass a script of turns with `--script`.
+`minion` runs a coding agent in a workspace. It reads a file, replaces one exact string, and runs a shell command. You can pass a script of turns, a local llama.cpp server, or a frontier model.
 
 ## Run a scripted task
 
@@ -19,9 +19,31 @@ A call is `read`, `edit`, or `exec`. `edit` has `path`, `old`, and `new`. `exec`
 
 End the script with a turn that has no calls. If the script runs out before that turn, `minion` exits with status 1.
 
+Do not pass `--model` with `--script`.
+
 The agent can read any path inside the workspace. It cannot write outside the workspace. It cannot write the `minion` package or a path you pass with `--protected`.
 
+## Run against llama.cpp
+
+```bash
+uv run minion --root . --llama http://127.0.0.1:8080 --model MODEL "Fix the greeting"
+```
+
+`minion` posts each turn to `{base}/v1/chat/completions`. `{base}` is the `--llama` URL. The request includes the `--model` id. `--llama` does not send `MINION_API_KEY`.
+
+## Run against a frontier model
+
+This frontier client is OpenAI chat completions. Set `MINION_API_KEY` to the bearer token. If that variable is unset or empty, `minion` exits with status 2 and does not open a connection.
+
+```bash
+MINION_API_KEY=KEY uv run minion --root . --frontier https://api.openai.com --model MODEL "Fix the greeting"
+```
+
+`minion` posts each turn to `{base}/v1/chat/completions`. `{base}` is the `--frontier` URL. The request includes the `--model` id.
+
 ## Tests
+
+A test run does not need a key.
 
 ```bash
 uv run --python 3.15 python -m unittest discover -s tests

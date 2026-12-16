@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -23,6 +24,7 @@ class _Script:
 
 def main(argv: list[str] | None = None) -> int:
     from minion.boundary import Boundary, BoundaryError
+    from minion.chat import ChatModel, Frontier, LlamaCpp
     from minion.loop import run
 
     parser = argparse.ArgumentParser(prog="minion")
@@ -31,17 +33,32 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-steps", type=int, default=16)
     parser.add_argument("--timeout", type=float, default=30)
     parser.add_argument("--script", type=Path)
+    parser.add_argument("--llama")
+    parser.add_argument("--frontier")
+    parser.add_argument("--model")
     parser.add_argument("task", nargs="?")
     args = parser.parse_args(argv)
-    if args.root is None or args.script is None or args.task is None:
+    if args.root is None or args.task is None or _mode_rejected(args):
         parser.print_usage(sys.stderr)
         return 2
+    api_key = ""
+    if args.frontier is not None:
+        found = os.environ.get("MINION_API_KEY")
+        if not found:
+            print("MINION_API_KEY is unset or empty", file=sys.stderr)
+            return 2
+        api_key = found
     protected: list[Path] = []
     for path in args.protected:
         protected.append(path if path.is_absolute() else args.root / path)
     try:
         boundary = Boundary.create(args.root, tuple(protected))
-        model = _load_script(args.script)
+        if args.script is not None:
+            model = _load_script(args.script)
+        elif args.llama is not None:
+            model = ChatModel(LlamaCpp(args.llama, args.model))
+        else:
+            model = ChatModel(Frontier(args.frontier, args.model, api_key))
         result = run(
             model,
             boundary,
@@ -58,6 +75,15 @@ def main(argv: list[str] | None = None) -> int:
     if result.final:
         print(result.final, file=sys.stderr)
     return 1
+
+
+def _mode_rejected(args: argparse.Namespace) -> bool:
+    count = (args.script is not None) + (args.llama is not None) + (args.frontier is not None)
+    if count != 1:
+        return True
+    if args.script is not None:
+        return args.model is not None
+    return not args.model
 
 
 def _load_script(path: Path) -> _Script:

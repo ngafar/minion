@@ -57,6 +57,10 @@ class ModelStopped(Exception):
     pass
 
 
+class ModelError(Exception):
+    pass
+
+
 @dataclass(frozen=True)
 class RunResult:
     status: str
@@ -81,7 +85,7 @@ def run(
     for _ in range(max_steps):
         try:
             turn = model.complete(tuple(messages))
-        except ModelStopped as exc:
+        except (ModelStopped, ModelError) as exc:
             return RunResult("incomplete", str(exc), tuple(messages))
         messages.append(Message("assistant", turn.text, turn.calls))
         if not turn.calls:
