@@ -57,7 +57,7 @@ Token counts come from the usage object on that call. `prompt_tokens` and `compl
 
 A turn that is cut short, filtered, or refused still stores usage when the response includes it, and it does not run tools. The run's token totals include those calls. If any model call has no usage, the run totals stay empty. The calls that did report usage still keep their own counts.
 
-`history` returns the 10 most recent runs unless you pass `limit` and `offset`. The runs on a page stay in the order they happened. A `run_id` reads that run alone. `limit` and `offset` then select its steps. `step_count` is the number of steps in the run. `step_offset` is the first step in the response. A task, model text, error, or tool argument longer than 4096 characters is cut in the response, and that object has `"truncated": true`. The log keeps the full text.
+`history` returns the 10 most recent runs unless you pass `limit` and `offset`. The runs on a page stay in the order they happened. A `run_id` reads that run alone. `limit` and `offset` then select its steps. `step_count` is the number of steps in the run. `step_offset` is the first step in the response. A task, model text, error, or tool argument longer than 4096 characters is cut in the response. The history JSON is at most 32 KiB. When the response is cut to fit, it stays valid JSON and has `"truncated": true`. The log keeps the full text.
 
 A later run can read earlier runs in the same log. A frontier model that calls `history` receives those records, including a task that a local model ran. The result can include source, edits, commands, and earlier model text. Calling `history` sends that text to the model that asked for it.
 

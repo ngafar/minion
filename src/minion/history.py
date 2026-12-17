@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import sqlite3
 import uuid
@@ -66,6 +67,9 @@ _STATUSES = ("finished", "incomplete", "max_steps")
 PAGE_DEFAULT = 10
 PAGE_MAX = 50
 TEXT_CAP = 4096
+RESPONSE_BUDGET = 32 * 1024
+_SQLITE_INT_MAX = 2**63 - 1
+_PROTECTED = frozenset({"run_id", "model", "source", "kind", "tool"})
 
 _CREATE = """
 CREATE TABLE IF NOT EXISTS events (
@@ -472,6 +476,8 @@ def _check_page(limit: int, offset: int) -> None:
         raise ValueError(f"limit must be from 1 to {PAGE_MAX}")
     if type(offset) is not int or offset < 0:
         raise ValueError("offset must be at least 0")
+    if offset > _SQLITE_INT_MAX:
+        raise ValueError("offset is too large")
 
 
 def _clip(value: str) -> tuple[str, bool]:
@@ -481,7 +487,130 @@ def _clip(value: str) -> tuple[str, bool]:
 
 
 def _dump(payload: object) -> str:
+    if isinstance(payload, dict):
+        return _bounded(payload)
+    return _compact(payload)
+
+
+def _compact(payload: object) -> str:
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def _nbytes(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def _bounded(payload: dict[str, object]) -> str:
+    if _nbytes(_compact(payload)) <= RESPONSE_BUDGET:
+        return _compact(payload)
+    if _nbytes(_render(payload, 0)) <= RESPONSE_BUDGET:
+        return _render(payload, _best_cap(payload))
+    body = copy.deepcopy(payload)
+    _shrink_lists(body)
+    text = _render(body, _best_cap(body))
+    if _nbytes(text) <= RESPONSE_BUDGET:
+        return text
+    return _compact({"truncated": True})
+
+
+def _render(body: dict[str, object], cap: int) -> str:
+    fitted = copy.deepcopy(body)
+    _clip_tree(fitted, cap)
+    fitted["truncated"] = True
+    return _compact(fitted)
+
+
+def _best_cap(body: dict[str, object]) -> int:
+    best = 0
+    low = 0
+    high = TEXT_CAP
+    while low <= high:
+        mid = (low + high) // 2
+        if _nbytes(_render(body, mid)) <= RESPONSE_BUDGET:
+            best = mid
+            low = mid + 1
+        else:
+            high = mid - 1
+    return best
+
+
+def _clip_tree(node: object, cap: int) -> bool:
+    if isinstance(node, dict):
+        changed = False
+        for key, value in list(node.items()):
+            if key == "truncated":
+                continue
+            if isinstance(value, str):
+                if key not in _PROTECTED and len(value) > cap:
+                    node[key] = value[:cap]
+                    changed = True
+            elif _clip_tree(value, cap):
+                changed = True
+        if changed:
+            node["truncated"] = True
+        return changed
+    if isinstance(node, list):
+        changed = False
+        for index, value in enumerate(node):
+            if isinstance(value, str):
+                if _clip_list_string(node, index) and len(value) > cap:
+                    node[index] = value[:cap]
+                    changed = True
+            elif _clip_tree(value, cap):
+                changed = True
+        return changed
+    return False
+
+
+def _clip_list_string(items: list[object], index: int) -> bool:
+    if len(items) == 2 and index == 0 and all(isinstance(item, str) for item in items):
+        return False
+    return True
+
+
+def _shrink_lists(body: dict[str, object]) -> None:
+    while _nbytes(_render(body, 0)) > RESPONSE_BUDGET:
+        target = _longest_content_list(body)
+        if target is None:
+            return
+        before = len(target)
+        _keep_prefix(body, target)
+        if len(target) >= before:
+            return
+
+
+def _longest_content_list(node: object) -> list[object] | None:
+    best: list[object] | None = None
+
+    def walk(current: object) -> None:
+        nonlocal best
+        if isinstance(current, dict):
+            for value in current.values():
+                walk(value)
+        elif isinstance(current, list) and current and isinstance(current[0], (dict, list)):
+            if best is None or len(current) > len(best):
+                best = current
+            for item in current:
+                walk(item)
+
+    walk(node)
+    return best
+
+
+def _keep_prefix(body: dict[str, object], items: list[object]) -> None:
+    original = list(items)
+    low = 0
+    high = len(original)
+    best = 0
+    while low <= high:
+        mid = (low + high) // 2
+        items[:] = original[:mid]
+        if _nbytes(_render(body, 0)) <= RESPONSE_BUDGET:
+            best = mid
+            low = mid + 1
+        else:
+            high = mid - 1
+    items[:] = original[:best]
 
 
 def _summary(run: RecordedRun) -> dict[str, object]:

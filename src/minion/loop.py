@@ -22,6 +22,7 @@ SYSTEM = (
     "history reads this run log. With no run_id it lists the 10 most recent runs. "
     "limit and offset page that list, and limit is at most 50. "
     "Pass run_id for that run's steps, paged by the same limit and offset. "
+    "A history response is at most 32 KiB. "
     "Paths outside the workspace and protected paths cannot be written. "
     "source and history do not write. "
     "When the task is done, reply with no tool call."
