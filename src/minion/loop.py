@@ -4,12 +4,13 @@ import os
 import stat
 import tempfile
 import time
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Protocol
 
 from minion.boundary import Boundary, BoundaryError, resolve_package_read
+from minion.catalog import Catalog
 from minion.history import PAGE_DEFAULT, CallRecord, History, Usage
 from minion.sandbox import run_command
 
@@ -25,6 +26,13 @@ SYSTEM = (
     "A history response is at most 32 KiB. "
     "Paths outside the workspace and protected paths cannot be written. "
     "source and history do not write. "
+    "save_tool stores a name, a description, and a command for later runs. "
+    "save_skill stores a name and a body for later runs. "
+    "skill with a name reads that body. skill with no name lists skill names. "
+    "A later run calls a saved tool by its name with an optional input. "
+    "input is the MINION_INPUT environment value and is not inserted into the command. "
+    "A saved command runs in the workspace the same way exec does. "
+    "A saved name cannot replace read, edit, exec, source, history, save_tool, save_skill, or skill. "
     "When the task is done, reply with no tool call."
 )
 
@@ -58,7 +66,58 @@ class HistoryRead:
     offset: int = 0
 
 
-Call = Read | Edit | Exec | Source | HistoryRead
+@dataclass(frozen=True)
+class SaveTool:
+    name: str
+    description: str
+    command: str
+
+
+@dataclass(frozen=True)
+class SaveSkill:
+    name: str
+    body: str
+
+
+@dataclass(frozen=True)
+class SkillRead:
+    name: str = ""
+
+
+@dataclass(frozen=True)
+class Saved:
+    name: str
+    input: str = ""
+
+
+Call = Read | Edit | Exec | Source | HistoryRead | SaveTool | SaveSkill | SkillRead | Saved
+
+
+def parse_call(tool: object, item: Mapping[str, object], catalog: Catalog | None) -> Call:
+    if tool == "read" and isinstance(item.get("path"), str):
+        return Read(item["path"])
+    if tool == "edit" and all(isinstance(item.get(key), str) for key in ("path", "old", "new")):
+        return Edit(item["path"], item["old"], item["new"])
+    if tool == "exec" and isinstance(item.get("command"), str):
+        return Exec(item["command"])
+    if tool == "source" and isinstance(item.get("path"), str):
+        return Source(item["path"])
+    if tool == "history":
+        run_id = item.get("run_id", "")
+        limit = item.get("limit", PAGE_DEFAULT)
+        offset = item.get("offset", 0)
+        if isinstance(run_id, str) and type(limit) is int and type(offset) is int:
+            return HistoryRead(run_id, limit, offset)
+    if tool == "save_tool" and all(isinstance(item.get(k), str) for k in ("name", "description", "command")):
+        return SaveTool(item["name"], item["description"], item["command"])
+    if tool == "save_skill" and all(isinstance(item.get(k), str) for k in ("name", "body")):
+        return SaveSkill(item["name"], item["body"])
+    if tool == "skill" and isinstance(item.get("name", ""), str):
+        return SkillRead(item.get("name", ""))
+    if isinstance(tool, str) and catalog is not None and catalog.tool(tool) is not None:
+        if isinstance(item.get("input", ""), str):
+            return Saved(tool, item.get("input", ""))
+    raise ValueError(f"unknown tool {tool}")
 
 
 @dataclass(frozen=True)
@@ -106,9 +165,22 @@ def run(
     clock: Callable[[], float] | None = None,
     model_name: str = "",
     source: str = "",
+    catalog: Catalog | None = None,
 ) -> RunResult:
     if max_steps < 1:
         raise ValueError("max_steps must be at least 1")
+    prompt = SYSTEM
+    if catalog is not None:
+        directory = catalog.path.parent
+        if directory != boundary.root / ".minion" or directory.resolve() != directory:
+            raise BoundaryError("catalog must be in the workspace .minion directory")
+        directory.mkdir(exist_ok=True)
+        if directory not in boundary.protected:
+            boundary = Boundary.create(boundary.root, (*boundary.protected, directory))
+        if catalog.tools():
+            prompt += " Saved tools: " + ", ".join(t.name for t in catalog.tools()) + "."
+        if catalog.skills():
+            prompt += " Skills: " + ", ".join(s.name for s in catalog.skills()) + "."
     tick = None
     run_id = ""
     started_run = 0.0
@@ -116,7 +188,7 @@ def run(
         tick = time.perf_counter if clock is None else clock
         run_id = history.start(task, model_name, source)
         started_run = tick()
-    messages = [Message("system", SYSTEM), Message("user", task)]
+    messages = [Message("system", prompt), Message("user", task)]
     for _ in range(max_steps):
         started = tick() if tick is not None else 0.0
         try:
@@ -143,9 +215,9 @@ def run(
             return RunResult("finished", turn.text, tuple(messages))
         for call in turn.calls:
             started_tool = tick() if tick is not None else 0.0
-            output = _dispatch(boundary, call, timeout, history)
+            output = _dispatch(boundary, call, timeout, history, catalog)
             if history is not None and tick is not None:
-                history.tool_result(run_id, _tool_name(call), output.startswith("ok "), _millis(tick, started_tool))
+                history.tool_result(run_id, tool_name(call), output.startswith("ok "), _millis(tick, started_tool))
             messages.append(Message("tool", output))
     if history is not None and tick is not None:
         history.finish(run_id, "max_steps", "", _millis(tick, started_run))
@@ -157,23 +229,10 @@ def _millis(clock: Callable[[], float], started: float) -> int:
 
 
 def _call_record(call: Call) -> CallRecord:
-    if isinstance(call, Read):
-        return CallRecord("read", (("path", call.path),))
-    if isinstance(call, Edit):
-        return CallRecord("edit", (("path", call.path), ("old", call.old), ("new", call.new)))
-    if isinstance(call, Exec):
-        return CallRecord("exec", (("command", call.command),))
-    if isinstance(call, Source):
-        return CallRecord("source", (("path", call.path),))
-    if isinstance(call, HistoryRead):
-        return CallRecord(
-            "history",
-            (("run_id", call.run_id), ("limit", str(call.limit)), ("offset", str(call.offset))),
-        )
-    raise TypeError(type(call).__name__)
+    return CallRecord(tool_name(call), tuple((k, str(v)) for k, v in asdict(call).items()))
 
 
-def _tool_name(call: Call) -> str:
+def tool_name(call: Call) -> str:
     if isinstance(call, Read):
         return "read"
     if isinstance(call, Edit):
@@ -184,29 +243,62 @@ def _tool_name(call: Call) -> str:
         return "source"
     if isinstance(call, HistoryRead):
         return "history"
+    if isinstance(call, SaveTool):
+        return "save_tool"
+    if isinstance(call, SaveSkill):
+        return "save_skill"
+    if isinstance(call, SkillRead):
+        return "skill"
+    if isinstance(call, Saved):
+        return call.name
     raise TypeError(type(call).__name__)
 
 
-def _dispatch(boundary: Boundary, call: Call, timeout: float, history: History | None) -> str:
+def _dispatch(boundary: Boundary, call: Call, timeout: float, history: History | None, catalog: Catalog | None) -> str:
     try:
         if isinstance(call, Read):
             return f"ok read\n{_read(boundary, call)}"
         if isinstance(call, Edit):
             return f"ok edit\n{_edit(boundary, call)}"
-        if isinstance(call, Exec):
-            code, output = run_command(boundary, call.command, timeout)
+        if isinstance(call, (SaveTool, SaveSkill, SkillRead)):
+            if catalog is None:
+                raise BoundaryError("catalog is not recording")
+            if isinstance(call, SkillRead):
+                if not call.name:
+                    return "ok skill\n" + "".join(s.name + "\n" for s in catalog.skills())
+                skill = catalog.skill(call.name)
+                if skill is None:
+                    raise BoundaryError(f"unknown skill {call.name}")
+                return f"ok skill\n{skill.body}"
+            if isinstance(call, SaveTool):
+                catalog.save_tool(call.name, call.description, call.command)
+            else:
+                catalog.save_skill(call.name, call.body)
+            return f"ok {tool_name(call)}\n{call.name}"
+        if isinstance(call, (Exec, Saved)):
+            if isinstance(call, Saved):
+                tool = catalog.tool(call.name) if catalog else None
+                if tool is None:
+                    raise BoundaryError("unknown tool")
+                if len(call.input) > 4096:
+                    raise BoundaryError("input is too long")
+                if "\0" in call.input:
+                    raise BoundaryError("input is invalid")
+                code, output = run_command(boundary, tool.command, timeout, input=call.input)
+            else:
+                code, output = run_command(boundary, call.command, timeout)
             label = "ok" if code == 0 else "error"
-            return f"{label} exec\nexit {code}\n{output}"
+            return f"{label} {tool_name(call)}\nexit {code}\n{output}"
         if isinstance(call, Source):
             return f"ok source\n{_source(call)}"
         if isinstance(call, HistoryRead):
             return _history_read(history, call)
         raise TypeError(type(call).__name__)
-    except BoundaryError as exc:
-        return f"error {_tool_name(call)}\n{exc}"
+    except (BoundaryError, ValueError) as exc:
+        return f"error {tool_name(call)}\n{exc}"
     except OSError as exc:
         detail = exc.strerror or str(exc)
-        return f"error {_tool_name(call)}\n{detail}"
+        return f"error {tool_name(call)}\n{detail}"
 
 
 def _source(call: Source) -> str:

@@ -4,61 +4,33 @@ import http.client
 import json
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Mapping, Protocol
 
-from minion.history import PAGE_DEFAULT, Usage
-from minion.loop import Call, Edit, Exec, HistoryRead, Message, ModelError, ModelTurn, Read, Source
+from minion.catalog import Catalog
+from minion.history import Usage
+from minion.loop import Call, Message, ModelError, ModelTurn, Saved, parse_call, tool_name
+
+
+def _schema(name: str, *fields: str, optional: bool = False, description: str | None = None):
+    function = {
+        "name": name,
+        "parameters": {
+            "type": "object",
+            "properties": {field: {"type": "string"} for field in fields},
+            "required": [] if optional else list(fields),
+        },
+    }
+    if description is not None:
+        function["description"] = description
+    return {"type": "function", "function": function}
+
 
 _TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "read",
-            "parameters": {
-                "type": "object",
-                "properties": {"path": {"type": "string"}},
-                "required": ["path"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "edit",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string"},
-                    "old": {"type": "string"},
-                    "new": {"type": "string"},
-                },
-                "required": ["path", "old", "new"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "exec",
-            "parameters": {
-                "type": "object",
-                "properties": {"command": {"type": "string"}},
-                "required": ["command"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "source",
-            "parameters": {
-                "type": "object",
-                "properties": {"path": {"type": "string"}},
-                "required": ["path"],
-            },
-        },
-    },
+    _schema("read", "path"),
+    _schema("edit", "path", "old", "new"),
+    _schema("exec", "command"),
+    _schema("source", "path"),
     {
         "type": "function",
         "function": {
@@ -74,6 +46,9 @@ _TOOLS = [
             },
         },
     },
+    _schema("save_tool", "name", "description", "command"),
+    _schema("save_skill", "name", "body"),
+    _schema("skill", "name", optional=True),
 ]
 
 
@@ -134,7 +109,9 @@ class ChatModel:
         endpoint: LlamaCpp | Frontier,
         transport: Transport | None = None,
         timeout: float = 120,
+        catalog: Catalog | None = None,
     ) -> None:
+        self._catalog = catalog
         self._endpoint = endpoint
         self._transport = _UrllibTransport() if transport is None else transport
         self._timeout = timeout
@@ -147,11 +124,15 @@ class ChatModel:
         }
         if isinstance(endpoint, Frontier):
             headers["Authorization"] = f"Bearer {endpoint.api_key}"
+        tools = _TOOLS.copy()
+        if self._catalog is not None:
+            tools.extend(_schema(t.name, "input", optional=True, description=t.description)
+                         for t in self._catalog.tools())
         body = json.dumps(
             {
                 "model": endpoint.model,
                 "messages": _history(messages),
-                "tools": _TOOLS,
+                "tools": tools,
                 "tool_choice": "auto",
             }
         ).encode()
@@ -166,7 +147,7 @@ class ChatModel:
             parsed = json.loads(payload)
         except (json.JSONDecodeError, UnicodeDecodeError, TypeError):
             raise ModelError("response is not JSON")
-        return _turn(parsed)
+        return _turn(parsed, self._catalog)
 
 
 def _history(messages: tuple[Message, ...]) -> list[dict[str, object]]:
@@ -188,7 +169,8 @@ def _history(messages: tuple[Message, ...]) -> list[dict[str, object]]:
             continue
         tool_calls = []
         for call in message.calls:
-            name, fields = _function(call)
+            name = tool_name(call)
+            fields = {"input": call.input} if isinstance(call, Saved) else asdict(call)
             call_id = f"call_{next_id}"
             next_id += 1
             pending.append(call_id)
@@ -209,21 +191,7 @@ def _history(messages: tuple[Message, ...]) -> list[dict[str, object]]:
     return encoded
 
 
-def _function(call: Call) -> tuple[str, dict[str, object]]:
-    if isinstance(call, Read):
-        return "read", {"path": call.path}
-    if isinstance(call, Edit):
-        return "edit", {"path": call.path, "old": call.old, "new": call.new}
-    if isinstance(call, Exec):
-        return "exec", {"command": call.command}
-    if isinstance(call, Source):
-        return "source", {"path": call.path}
-    if isinstance(call, HistoryRead):
-        return "history", {"run_id": call.run_id, "limit": call.limit, "offset": call.offset}
-    raise TypeError(type(call).__name__)
-
-
-def _turn(payload: object) -> ModelTurn:
+def _turn(payload: object, catalog: Catalog | None) -> ModelTurn:
     if not isinstance(payload, dict):
         raise ModelError("response has no choices")
     choices = payload.get("choices")
@@ -238,7 +206,7 @@ def _turn(payload: object) -> ModelTurn:
     usage = _usage(payload)
     try:
         _check_stop(first, message)
-        return ModelTurn(_text(message), _calls(message), usage)
+        return ModelTurn(_text(message), _calls(message, catalog), usage)
     except ModelError as exc:
         raise ModelError(str(exc), usage) from None
 
@@ -286,16 +254,16 @@ def _text(message: Mapping[str, object]) -> str:
     raise ModelError("invalid response")
 
 
-def _calls(message: Mapping[str, object]) -> tuple[Call, ...]:
+def _calls(message: Mapping[str, object], catalog: Catalog | None) -> tuple[Call, ...]:
     raw = message.get("tool_calls")
     if raw is None:
         return ()
     if not isinstance(raw, list):
         raise ModelError("invalid tool call")
-    return tuple(_call(item) for item in raw)
+    return tuple(_call(item, catalog) for item in raw)
 
 
-def _call(item: object) -> Call:
+def _call(item: object, catalog: Catalog | None) -> Call:
     if not isinstance(item, dict):
         raise ModelError("invalid tool call")
     function = item.get("function")
@@ -303,21 +271,10 @@ def _call(item: object) -> Call:
         raise ModelError("invalid tool call")
     name = function.get("name")
     arguments = _arguments(function.get("arguments"))
-    if name == "read" and isinstance(arguments.get("path"), str):
-        return Read(arguments["path"])
-    if name == "edit" and all(isinstance(arguments.get(key), str) for key in ("path", "old", "new")):
-        return Edit(arguments["path"], arguments["old"], arguments["new"])
-    if name == "exec" and isinstance(arguments.get("command"), str):
-        return Exec(arguments["command"])
-    if name == "source" and isinstance(arguments.get("path"), str):
-        return Source(arguments["path"])
-    if name == "history":
-        run_id = arguments.get("run_id", "")
-        limit = arguments.get("limit", PAGE_DEFAULT)
-        offset = arguments.get("offset", 0)
-        if isinstance(run_id, str) and type(limit) is int and type(offset) is int:
-            return HistoryRead(run_id, limit, offset)
-    raise ModelError("invalid tool call")
+    try:
+        return parse_call(name, arguments, catalog)
+    except ValueError:
+        raise ModelError("invalid tool call") from None
 
 
 def _arguments(raw: object) -> Mapping[str, object]:

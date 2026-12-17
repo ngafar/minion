@@ -25,6 +25,7 @@ class _Script:
 
 def main(argv: list[str] | None = None) -> int:
     from minion.boundary import Boundary, BoundaryError
+    from minion.catalog import Catalog
     from minion.chat import ChatModel, Frontier, LlamaCpp
     from minion.history import History
     from minion.loop import run
@@ -60,16 +61,20 @@ def main(argv: list[str] | None = None) -> int:
             Boundary.create(args.root)
         history_path = _history_file(args.root, args.history)
         boundary = Boundary.create(args.root, tuple(protected))
+        catalog_path = boundary.root / ".minion" / "catalog.json"
+        if history_path == catalog_path:
+            raise ValueError("history and catalog must be separate files")
+        catalog = Catalog(catalog_path)
         if args.script is not None:
-            model = _load_script(args.script)
+            model = _load_script(args.script, catalog)
             model_name = ""
             source = "script"
         elif args.llama is not None:
-            model = ChatModel(LlamaCpp(args.llama, args.model))
+            model = ChatModel(LlamaCpp(args.llama, args.model), catalog=catalog)
             model_name = args.model
             source = "llama"
         else:
-            model = ChatModel(Frontier(args.frontier, args.model, api_key))
+            model = ChatModel(Frontier(args.frontier, args.model, api_key), catalog=catalog)
             model_name = args.model
             source = "frontier"
         if _protect_history(args.root, history_path, protected):
@@ -84,6 +89,7 @@ def main(argv: list[str] | None = None) -> int:
             history=history,
             model_name=model_name,
             source=source,
+            catalog=catalog,
         )
     except (BoundaryError, ValueError, OSError, sqlite3.Error) as exc:
         print(exc, file=sys.stderr)
@@ -136,7 +142,7 @@ def _mode_rejected(args: argparse.Namespace) -> bool:
     return not args.model
 
 
-def _load_script(path: Path) -> _Script:
+def _load_script(path: Path, catalog: Catalog) -> _Script:
     turns: list[ModelTurn] = []
     for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         if not line.strip():
@@ -145,11 +151,11 @@ def _load_script(path: Path) -> _Script:
             payload = json.loads(line)
         except json.JSONDecodeError as exc:
             raise ValueError(f"line {line_number} is not valid JSON") from exc
-        turns.append(_parse_turn(payload))
+        turns.append(_parse_turn(payload, catalog))
     return _Script(tuple(turns))
 
 
-def _parse_turn(payload: object) -> ModelTurn:
+def _parse_turn(payload: object, catalog: Catalog) -> ModelTurn:
     from minion.loop import ModelTurn
 
     if not isinstance(payload, dict):
@@ -158,28 +164,11 @@ def _parse_turn(payload: object) -> ModelTurn:
     calls = payload.get("calls", [])
     if not isinstance(text, str) or not isinstance(calls, list):
         raise ValueError("a turn needs text and calls")
-    return ModelTurn(text, tuple(_parse_call(item) for item in calls))
+    from minion.loop import parse_call
 
-
-def _parse_call(item: object) -> Read | Edit | Exec | Source | HistoryRead:
-    from minion.history import PAGE_DEFAULT
-    from minion.loop import Edit, Exec, HistoryRead, Read, Source
-
-    if not isinstance(item, dict):
-        raise ValueError("a call must be a JSON object")
-    tool = item.get("tool")
-    if tool == "read" and isinstance(item.get("path"), str):
-        return Read(item["path"])
-    if tool == "edit" and all(isinstance(item.get(key), str) for key in ("path", "old", "new")):
-        return Edit(item["path"], item["old"], item["new"])
-    if tool == "exec" and isinstance(item.get("command"), str):
-        return Exec(item["command"])
-    if tool == "source" and isinstance(item.get("path"), str):
-        return Source(item["path"])
-    if tool == "history":
-        run_id = item.get("run_id", "")
-        limit = item.get("limit", PAGE_DEFAULT)
-        offset = item.get("offset", 0)
-        if isinstance(run_id, str) and type(limit) is int and type(offset) is int:
-            return HistoryRead(run_id, limit, offset)
-    raise ValueError(f"unknown tool {tool}")
+    parsed = []
+    for item in calls:
+        if not isinstance(item, dict):
+            raise ValueError("a call must be a JSON object")
+        parsed.append(parse_call(item.get("tool"), item, catalog))
+    return ModelTurn(text, tuple(parsed))

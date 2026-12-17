@@ -1017,6 +1017,13 @@ _PROMPT = (
     "A history response is at most 32 KiB. "
     "Paths outside the workspace and protected paths cannot be written. "
     "source and history do not write. "
+    "save_tool stores a name, a description, and a command for later runs. "
+    "save_skill stores a name and a body for later runs. "
+    "skill with a name reads that body. skill with no name lists skill names. "
+    "A later run calls a saved tool by its name with an optional input. "
+    "input is the MINION_INPUT environment value and is not inserted into the command. "
+    "A saved command runs in the workspace the same way exec does. "
+    "A saved name cannot replace read, edit, exec, source, history, save_tool, save_skill, or skill. "
     "When the task is done, reply with no tool call."
 )
 

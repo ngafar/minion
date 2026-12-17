@@ -622,7 +622,7 @@ def _assert_tools(test: unittest.TestCase, payload: dict[str, object]) -> None:
     tools = payload["tools"]
     assert isinstance(tools, list)
     names = [tool["function"]["name"] for tool in tools]
-    test.assertEqual(names, ["read", "edit", "exec", "source", "history"])
+    test.assertEqual(names, ["read", "edit", "exec", "source", "history", "save_tool", "save_skill", "skill"])
     parameters = {tool["function"]["name"]: tool["function"]["parameters"] for tool in tools}
     test.assertEqual(parameters["read"]["required"], ["path"])
     test.assertEqual(parameters["read"]["properties"]["path"]["type"], "string")

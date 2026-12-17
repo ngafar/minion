@@ -15,7 +15,7 @@ Each line of the script is one model turn.
 {"text": "done", "calls": []}
 ```
 
-A call is `read`, `edit`, `exec`, `source`, or `history`. `edit` has `path`, `old`, and `new`. `exec` has `command`.
+Built-in calls include `read`, `edit`, `exec`, `source`, `history`, `save_tool`, `save_skill`, and `skill`. `edit` has `path`, `old`, and `new`. `exec` has `command`.
 
 `source` reads a path inside the minion package and cannot leave it. A directory lists its names. `history` takes an optional `run_id` and no path. With no `run_id` it lists the 10 most recent runs. `limit` and `offset` page that list. `limit` must be from 1 to 50. Pass `run_id` to read that run's steps, paged by the same `limit` and `offset`. The record includes per-call and total `prompt_tokens`, `completion_tokens`, and `cached_tokens`. It has no price. `source` and `history` are read-only.
 
@@ -24,6 +24,28 @@ End the script with a turn that has no calls. If the script runs out before that
 Do not pass `--model` with `--script`.
 
 The agent can read any path inside the workspace. It cannot write outside the workspace. It cannot write the `minion` package, the history file, or a path you pass with `--protected`.
+
+## Save tools and skills
+
+Minion keeps one catalog per workspace in `.minion/catalog.json`, even with a custom `--history`. Run one writer at a time. Saving an existing name updates it in place. The catalog accepts up to 32 tools and 32 skills. Names match `[a-z][a-z0-9_]{0,31}` and cannot shadow built-ins.
+
+For example, run this script to save a command and a short procedure.
+
+```jsonl
+{"calls":[{"tool":"save_tool","name":"show","description":"Print the input","command":"printf '%s' \"$MINION_INPUT\""},{"tool":"save_skill","name":"review","body":"Read the diff and check the tests."}]}
+{"text":"done"}
+```
+
+Run a second script in the same workspace to use them.
+
+```jsonl
+{"calls":[{"tool":"skill"},{"tool":"skill","name":"review"},{"tool":"show","input":"hello"}]}
+{"text":"done"}
+```
+
+Scripts validate every call before starting. A chat model can call a new tool on its next turn. It receives saved tool descriptions and skill names. Calling `skill` lists names, and passing a name reads the text. Minion never executes a skill body.
+
+Saved commands use the same Linux sandbox as `exec`. They receive optional input through `MINION_INPUT` (empty by default, up to 4096 characters). Quote it as shown above. Ordinary `exec` leaves the variable unset. Review a workspace's catalog before using it, since a saved tool can run commands and modify workspace files. Keep secrets out of descriptions, skills, and arguments.
 
 ## Run against llama.cpp
 
