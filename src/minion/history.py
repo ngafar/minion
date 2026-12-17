@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import sqlite3
 import uuid
@@ -28,6 +29,7 @@ class ModelStep:
     usage: Usage | None
     text: str
     calls: tuple[CallRecord, ...]
+    policy_revision: str | None = None
 
 
 @dataclass(frozen=True)
@@ -42,9 +44,17 @@ class ModelFailure:
     latency_ms: int
     error: str
     usage: Usage | None
+    policy_revision: str | None = None
 
 
-Step = ModelStep | ToolStep | ModelFailure
+@dataclass(frozen=True)
+class PolicyTransition:
+    action: str
+    previous_revision: str | None
+    policy_revision: str
+
+
+Step = ModelStep | ToolStep | ModelFailure | PolicyTransition
 
 
 @dataclass(frozen=True)
@@ -60,6 +70,9 @@ class RecordedRun:
     completion_tokens: int | None
     cached_tokens: int | None
     steps: tuple[Step, ...]
+    self_modify: bool | None = None
+    initial_policy_revision: str | None = None
+    final_policy_revision: str | None = None
 
 
 _SOURCES = ("script", "llama", "frontier")
@@ -69,7 +82,10 @@ PAGE_MAX = 50
 TEXT_CAP = 4096
 RESPONSE_BUDGET = 32 * 1024
 _SQLITE_INT_MAX = 2**63 - 1
-_PROTECTED = frozenset({"run_id", "model", "source", "kind", "tool"})
+_PROTECTED = frozenset({
+    "run_id", "model", "source", "kind", "tool", "action", "previous_revision",
+    "policy_revision", "initial_policy_revision", "final_policy_revision",
+})
 
 _CREATE = """
 CREATE TABLE IF NOT EXISTS events (
@@ -94,6 +110,10 @@ def _token_fields(usage: Usage | None) -> dict[str, int | None]:
     }
 
 
+def _revision_fields(revision: str | None) -> dict[str, str]:
+    return {} if revision is None else {"policy_revision": revision}
+
+
 class History:
     def __init__(self, path: str | Path) -> None:
         self._conn = sqlite3.connect(path)
@@ -104,12 +124,49 @@ class History:
             self._conn.close()
             raise
 
-    def start(self, task: str, model: str, source: str) -> str:
+    def start(
+        self, task: str, model: str, source: str, *,
+        self_modify: bool | None = None, policy_revision: str | None = None,
+        workspace: Path | None = None, recovered: bool = False,
+    ) -> str:
         if source not in _SOURCES:
             raise ValueError(f"unknown source {source}")
         run_id = uuid.uuid4().hex
-        self._append(run_id, "run_started", {"task": task, "model": model, "source": source})
+        payload: dict[str, object] = {"task": task, "model": model, "source": source}
+        if self_modify is not None:
+            payload["self_modify"] = self_modify
+        previous = None
+        if self_modify and workspace is not None:
+            workspace_id = hashlib.sha256(bytes(workspace)).hexdigest()
+            payload["workspace_id"] = workspace_id
+            if recovered:
+                previous = self._last_revision(workspace_id)
+        self._append(run_id, "run_started", {**payload, **_revision_fields(policy_revision)})
+        if recovered and policy_revision is not None:
+            self.policy_transition(run_id, "recovery", previous, policy_revision)
         return run_id
+
+    def _last_revision(self, workspace_id: str) -> str | None:
+        # One custom history database may contain runs from several workspaces.
+        starts = self._conn.execute(
+            "SELECT run_id, payload FROM events WHERE kind = 'run_started' ORDER BY id DESC"
+        )
+        for run_id, raw in starts:
+            try:
+                start = _object(raw)
+            except ValueError:
+                continue
+            if start.get("workspace_id") != workspace_id or start.get("self_modify") is not True:
+                continue
+            change = self._conn.execute(
+                "SELECT payload FROM events WHERE run_id = ? AND kind = 'policy_transition' ORDER BY seq DESC LIMIT 1",
+                (run_id,),
+            ).fetchone()
+            try:
+                return _optional_revision(_object(change[0]) if change else start)
+            except ValueError:
+                return None
+        return None
 
     def model_turn(
         self,
@@ -118,6 +175,7 @@ class History:
         usage: Usage | None,
         text: str,
         calls: tuple[CallRecord, ...],
+        *, policy_revision: str | None = None,
     ) -> None:
         self._append(
             run_id,
@@ -127,20 +185,34 @@ class History:
                 "text": text,
                 "calls": [{"tool": call.tool, "args": call.args} for call in calls],
                 **_token_fields(usage),
+                **_revision_fields(policy_revision),
             },
         )
 
     def tool_result(self, run_id: str, tool: str, ok: bool, latency_ms: int) -> None:
         self._append(run_id, "tool_result", {"tool": tool, "ok": ok, "latency_ms": latency_ms})
 
-    def model_failed(self, run_id: str, latency_ms: int, error: str, usage: Usage | None) -> None:
+    def policy_transition(
+        self, run_id: str, action: str, previous_revision: str | None, policy_revision: str,
+    ) -> None:
+        self._append(run_id, "policy_transition", {
+            "action": action, "previous_revision": previous_revision, "policy_revision": policy_revision,
+        })
+
+    def model_failed(
+        self, run_id: str, latency_ms: int, error: str, usage: Usage | None, *,
+        policy_revision: str | None = None,
+    ) -> None:
         self._append(
             run_id,
             "model_failed",
-            {"latency_ms": latency_ms, "error": error, **_token_fields(usage)},
+            {"latency_ms": latency_ms, "error": error, **_token_fields(usage), **_revision_fields(policy_revision)},
         )
 
-    def finish(self, run_id: str, status: str, final: str, latency_ms: int) -> None:
+    def finish(
+        self, run_id: str, status: str, final: str, latency_ms: int, *,
+        policy_revision: str | None = None,
+    ) -> None:
         if status not in _STATUSES:
             raise ValueError(f"unknown status {status}")
         self._append(
@@ -151,6 +223,7 @@ class History:
                 "final": final,
                 "latency_ms": latency_ms,
                 **_token_fields(self._usage_total(run_id)),
+                **_revision_fields(policy_revision),
             },
         )
 
@@ -293,6 +366,8 @@ def _recorded(run_id: str, events: list[tuple[str, dict[str, object]]]) -> Recor
     task: str | None = None
     model: str | None = None
     source: str | None = None
+    self_modify = None
+    initial_revision = None
     steps: list[Step] = []
     finished: dict[str, object] | None = None
     for kind, payload in events:
@@ -301,6 +376,10 @@ def _recorded(run_id: str, events: list[tuple[str, dict[str, object]]]) -> Recor
                 task = _string(payload, "task")
                 model = _string(payload, "model")
                 source = _source(payload)
+                self_modify = payload.get("self_modify")
+                if self_modify is not None and type(self_modify) is not bool:
+                    raise ValueError("invalid event payload")
+                initial_revision = _optional_revision(payload)
             continue
         if kind == "run_finished":
             finished = payload
@@ -310,7 +389,8 @@ def _recorded(run_id: str, events: list[tuple[str, dict[str, object]]]) -> Recor
         raise ValueError("invalid event payload")
     recorded_steps = tuple(steps)
     if finished is None:
-        return RecordedRun(run_id, task, model, source, None, "", None, None, None, None, recorded_steps)
+        return RecordedRun(run_id, task, model, source, None, "", None, None, None, None,
+                           recorded_steps, self_modify, initial_revision)
     usage = _stored_usage(finished)
     return RecordedRun(
         run_id,
@@ -324,10 +404,20 @@ def _recorded(run_id: str, events: list[tuple[str, dict[str, object]]]) -> Recor
         None if usage is None else usage.completion_tokens,
         None if usage is None else usage.cached_tokens,
         recorded_steps,
+        self_modify,
+        initial_revision,
+        _optional_revision(finished),
     )
 
 
+def _optional_revision(payload: dict[str, object], key: str = "policy_revision") -> str | None:
+    return None if payload.get(key) is None else _string(payload, key)
+
+
 def _step(kind: str, payload: dict[str, object]) -> Step:
+    if kind == "policy_transition":
+        return PolicyTransition(_string(payload, "action"), _optional_revision(payload, "previous_revision"),
+                                _string(payload, "policy_revision"))
     if kind == "model_turn":
         return _model_step(payload)
     if kind == "tool_result":
@@ -343,6 +433,7 @@ def _model_step(payload: dict[str, object]) -> ModelStep:
         _stored_usage(payload),
         _string(payload, "text"),
         _calls(payload.get("calls")),
+        _optional_revision(payload),
     )
 
 
@@ -354,7 +445,8 @@ def _tool_step(payload: dict[str, object]) -> ToolStep:
 
 
 def _failure(payload: dict[str, object]) -> ModelFailure:
-    return ModelFailure(_integer(payload, "latency_ms"), _string(payload, "error"), _stored_usage(payload))
+    return ModelFailure(_integer(payload, "latency_ms"), _string(payload, "error"),
+                        _stored_usage(payload), _optional_revision(payload))
 
 
 def _stored_usage(payload: dict[str, object]) -> Usage | None:
@@ -626,6 +718,12 @@ def _summary(run: RecordedRun) -> dict[str, object]:
         "completion_tokens": run.completion_tokens,
         "cached_tokens": run.cached_tokens,
     }
+    if run.self_modify is not None:
+        body["self_modify"] = run.self_modify
+    if run.initial_policy_revision is not None:
+        body["initial_policy_revision"] = run.initial_policy_revision
+    if run.final_policy_revision is not None:
+        body["final_policy_revision"] = run.final_policy_revision
     if cut:
         body["truncated"] = True
     return body
@@ -647,11 +745,15 @@ def _render_step(step: Step) -> dict[str, object]:
             "latency_ms": step.latency_ms,
             "text": text,
             **_token_fields(step.usage),
+            **_revision_fields(step.policy_revision),
             "calls": calls,
         }
         if cut:
             body["truncated"] = True
         return body
+    if isinstance(step, PolicyTransition):
+        return {"kind": "policy_transition", "action": step.action,
+                "previous_revision": step.previous_revision, "policy_revision": step.policy_revision}
     if isinstance(step, ToolStep):
         return {"kind": "tool", "tool": step.tool, "ok": step.ok, "latency_ms": step.latency_ms}
     if isinstance(step, ModelFailure):
@@ -661,6 +763,7 @@ def _render_step(step: Step) -> dict[str, object]:
             "latency_ms": step.latency_ms,
             "error": error,
             **_token_fields(step.usage),
+            **_revision_fields(step.policy_revision),
         }
         if cut:
             body["truncated"] = True

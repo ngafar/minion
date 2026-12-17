@@ -49,6 +49,41 @@ Scripts validate every call before starting. A chat model can call a new tool on
 
 Saved commands use the same Linux sandbox as `exec`. They receive optional input through `MINION_INPUT` (empty by default, up to 4096 characters). Quote it as shown above. Ordinary `exec` leaves the variable unset. Review a workspace's catalog before using it, since a saved tool can run commands and modify workspace files. Keep secrets out of descriptions, skills, and arguments.
 
+## Let Minion revise its harness
+
+Use `--self-modify` in a trusted workspace to let Minion change the instructions and conversation context it sends to the model. Without the flag, Minion ignores stored policies and disables policy changes. An enabled run can send workspace instructions to the selected provider. Review them before enabling this in a shared workspace.
+
+```bash
+uv run minion --root . --self-modify --llama http://127.0.0.1:8080 --model MODEL "Inspect the policy and test a smaller context for this task."
+```
+
+The `harness-policy` tool accepts five actions.
+
+| Action | Behavior |
+| --- | --- |
+| `inspect` | Show the active policy, its revision, the previous and tested revision IDs, and recovery status. |
+| `test` | Propose a complete policy. Check it against a synthetic conversation and return sample context sizes and a revision ID. Nothing is saved. |
+| `activate` | Supply the latest successfully tested revision ID from this run. Minion checks it again, saves it, and uses it on the next model turn. |
+| `rollback` | Restore the preceding policy. |
+| `reset` | Restore the built-in policy. |
+
+`instructions` adds up to 4096 characters after the runtime prompt. `recent_turns` keeps the last 1–128 assistant turns together with their tool results. `tool_chars` caps each ordinary tool response at 256–65536 characters. Zero disables either limit. The system prompt, original task, and successful policy and history responses stay intact. History applies its own 32 KiB JSON limit. Context limits affect outgoing requests only. The loop retains the full conversation for the current run.
+
+For a reproducible example, save the following as `policy.jsonl` and run `uv run minion --root . --self-modify --script policy.jsonl "Try a shorter context"`. The revision ID below belongs to this exact policy. In chat, use the ID from the test result.
+
+```jsonl
+{"calls":[{"tool":"harness-policy","action":"test","policy":{"instructions":"Check assumptions.","recent_turns":1,"tool_chars":256}}]}
+{"calls":[{"tool":"harness-policy","action":"activate","revision":"5fd0bb30cee4c2bd89fe0a19db51be6c3ecdd83183fe72bb3dc829f0a6228aa2"}]}
+{"calls":[{"tool":"harness-policy","action":"inspect"}]}
+{"text":"done"}
+```
+
+Minion alternates writes between `.minion/harness.json` and `.minion/harness.alt.json`. Run one writer per workspace. On startup Minion checks the contents and conversation behavior of both versions, then uses the newest valid one or the built-in defaults. Explicitly protecting either file or a parent directory blocks policy writes. The revision hash identifies content. It cannot establish who wrote a policy.
+
+If a proposal has the right field types but invalid limits or instructions, the guardian returns a tool error. The model can correct and retest it in the same run. A failed test clears the pending candidate and leaves the active policy unchanged.
+
+The checks verify conversation structure and tool pairing. They cannot predict whether a policy will improve task quality. The policy cannot execute code, change sandbox permissions, choose models, or change step limits.
+
 ## Run against llama.cpp
 
 ```bash
@@ -82,6 +117,10 @@ Token counts come from the usage object on that call. `prompt_tokens` and `compl
 A turn that is cut short, filtered, or refused still stores usage when the response includes it, and it does not run tools. The run's token totals include those calls. If any model call has no usage, the run totals stay empty. The calls that did report usage still keep their own counts.
 
 `history` returns the 10 most recent runs unless you pass `limit` and `offset`. The runs on a page stay in the order they happened. A `run_id` reads that run alone. `limit` and `offset` then select its steps. `step_count` is the number of steps in the run. `step_offset` is the first step in the response. A task, model text, error, or tool argument longer than 4096 characters is cut in the response. The history JSON is at most 32 KiB. When the response is cut to fit, it stays valid JSON and has `"truncated": true`. The log keeps the full text.
+
+Run summaries include `self_modify`, `initial_policy_revision` and, when finished, `final_policy_revision`. Model steps and failures identify the request's `policy_revision`. With self-modification disabled, the recorded revision is the built-in policy. Older records omit fields they never captured.
+
+Successful activation, rollback, reset and startup recovery appear as `policy_transition` steps with an action, `previous_revision` and resulting `policy_revision`. For recovery, the previous revision is the last one recorded for this workspace in an enabled run, or `null` if unknown. Enabled runs store a hash of the resolved workspace path to distinguish workspaces sharing a history database.
 
 A later run can read earlier runs in the same log. A frontier model that calls `history` receives those records, including a task that a local model ran. The result can include source, edits, commands, and earlier model text. Calling `history` sends that text to the model that asked for it.
 
