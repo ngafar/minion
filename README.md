@@ -67,7 +67,7 @@ The `harness-policy` tool accepts five actions.
 | `rollback` | Restore the preceding policy. |
 | `reset` | Restore the built-in policy. |
 
-`instructions` adds up to 4096 characters after the runtime prompt. `recent_turns` keeps the last 1–128 assistant turns together with their tool results. `tool_chars` caps each ordinary tool response at 256–65536 characters. Zero disables either limit. The system prompt, original task, and policy responses stay intact. Context limits affect outgoing requests only. The loop retains the full conversation for the current run.
+`instructions` adds up to 4096 characters after the runtime prompt. `recent_turns` keeps the last 1–128 assistant turns together with their tool results. `tool_chars` caps each ordinary tool response at 256–65536 characters. Zero disables either limit. The system prompt, original task, and successful policy and history responses stay intact. History applies its own 32 KiB JSON limit. Context limits affect outgoing requests only. The loop retains the full conversation for the current run.
 
 For a reproducible example, save the following as `policy.jsonl` and run `uv run minion --root . --self-modify --script policy.jsonl "Try a shorter context"`. The revision ID below belongs to this exact policy. In chat, use the ID from the test result.
 
@@ -79,6 +79,8 @@ For a reproducible example, save the following as `policy.jsonl` and run `uv run
 ```
 
 Minion alternates writes between `.minion/harness.json` and `.minion/harness.alt.json`. Run one writer per workspace. On startup Minion checks the contents and conversation behavior of both versions, then uses the newest valid one or the built-in defaults. Explicitly protecting either file or a parent directory blocks policy writes. The revision hash identifies content. It cannot establish who wrote a policy.
+
+If a proposal has the right field types but invalid limits or instructions, the guardian returns a tool error. The model can correct and retest it in the same run. A failed test clears the pending candidate and leaves the active policy unchanged.
 
 The checks verify conversation structure and tool pairing. They cannot predict whether a policy will improve task quality. The policy cannot execute code, change sandbox permissions, choose models, or change step limits.
 
@@ -115,6 +117,10 @@ Token counts come from the usage object on that call. `prompt_tokens` and `compl
 A turn that is cut short, filtered, or refused still stores usage when the response includes it, and it does not run tools. The run's token totals include those calls. If any model call has no usage, the run totals stay empty. The calls that did report usage still keep their own counts.
 
 `history` returns the 10 most recent runs unless you pass `limit` and `offset`. The runs on a page stay in the order they happened. A `run_id` reads that run alone. `limit` and `offset` then select its steps. `step_count` is the number of steps in the run. `step_offset` is the first step in the response. A task, model text, error, or tool argument longer than 4096 characters is cut in the response. The history JSON is at most 32 KiB. When the response is cut to fit, it stays valid JSON and has `"truncated": true`. The log keeps the full text.
+
+Run summaries include `self_modify`, `initial_policy_revision` and, when finished, `final_policy_revision`. Model steps and failures identify the request's `policy_revision`. With self-modification disabled, the recorded revision is the built-in policy. Older records omit fields they never captured.
+
+Successful activation, rollback, reset and startup recovery appear as `policy_transition` steps with an action, `previous_revision` and resulting `policy_revision`. For recovery, the previous revision is the last one recorded for this workspace in an enabled run, or `null` if unknown. Enabled runs store a hash of the resolved workspace path to distinguish workspaces sharing a history database.
 
 A later run can read earlier runs in the same log. A frontier model that calls `history` receives those records, including a task that a local model ran. The result can include source, edits, commands, and earlier model text. Calling `history` sends that text to the model that asked for it.
 

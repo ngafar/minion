@@ -12,7 +12,7 @@ from typing import Protocol
 
 from minion.boundary import Boundary, BoundaryError, resolve_package_read
 from minion.catalog import Catalog
-from minion.harness import GUIDE, Guardian, HarnessCall
+from minion.harness import GUIDE, Guardian, HarnessCall, Policy
 from minion.history import PAGE_DEFAULT, CallRecord, History, Usage
 from minion.sandbox import run_command
 
@@ -192,12 +192,16 @@ def run(
         prompt += GUIDE
         if guardian.recovered:
             prompt += " Startup recovered a fallback policy. Inspect it before making changes."
+    revision = guardian.active.revision if guardian else Policy().revision
     tick = None
     run_id = ""
     started_run = 0.0
     if history is not None:
         tick = time.perf_counter if clock is None else clock
-        run_id = history.start(task, model_name, source)
+        run_id = history.start(
+            task, model_name, source, self_modify=self_modify, policy_revision=revision,
+            workspace=boundary.root, recovered=guardian is not None and guardian.recovered,
+        )
         started_run = tick()
     messages = [Message("system", prompt), Message("user", task)]
     for _ in range(max_steps):
@@ -211,8 +215,8 @@ def run(
             text = str(exc)
             if history is not None and tick is not None:
                 usage = exc.usage if isinstance(exc, ModelError) else None
-                history.model_failed(run_id, _millis(tick, started), text, usage)
-                history.finish(run_id, "incomplete", text, _millis(tick, started_run))
+                history.model_failed(run_id, _millis(tick, started), text, usage, policy_revision=revision)
+                history.finish(run_id, "incomplete", text, _millis(tick, started_run), policy_revision=revision)
             return RunResult("incomplete", text, tuple(messages))
         if history is not None and tick is not None:
             history.model_turn(
@@ -221,20 +225,25 @@ def run(
                 turn.usage,
                 turn.text,
                 tuple(_call_record(call) for call in turn.calls),
+                policy_revision=revision,
             )
         messages.append(Message("assistant", turn.text, turn.calls))
         if not turn.calls:
             if history is not None and tick is not None:
-                history.finish(run_id, "finished", turn.text, _millis(tick, started_run))
+                history.finish(run_id, "finished", turn.text, _millis(tick, started_run), policy_revision=revision)
             return RunResult("finished", turn.text, tuple(messages))
         for call in turn.calls:
             started_tool = tick() if tick is not None else 0.0
             output = _dispatch(boundary, call, timeout, history, catalog, guardian)
             if history is not None and tick is not None:
-                history.tool_result(run_id, tool_name(call), output.startswith("ok "), _millis(tick, started_tool))
+                ok = output.startswith("ok ")
+                history.tool_result(run_id, tool_name(call), ok, _millis(tick, started_tool))
+                if ok and guardian and isinstance(call, HarnessCall) and call.action in ("activate", "rollback", "reset"):
+                    previous, revision = revision, guardian.active.revision
+                    history.policy_transition(run_id, call.action, previous, revision)
             messages.append(Message("tool", output))
     if history is not None and tick is not None:
-        history.finish(run_id, "max_steps", "", _millis(tick, started_run))
+        history.finish(run_id, "max_steps", "", _millis(tick, started_run), policy_revision=revision)
     return RunResult("max_steps", "", tuple(messages))
 
 

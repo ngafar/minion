@@ -29,12 +29,16 @@ class Policy:
     tool_chars: int = 0
 
     def __post_init__(self):
-        if not isinstance(self.instructions, str) or len(self.instructions) > 4096 or "\0" in self.instructions:
-            raise ValueError("invalid instructions")
+        if not isinstance(self.instructions, str) or type(self.recent_turns) is not int or type(self.tool_chars) is not int:
+            raise ValueError("expected string instructions and integer limits")
+
+    def validate(self) -> None:
+        if len(self.instructions) > 4096 or "\0" in self.instructions:
+            raise ValueError("instructions must be at most 4096 characters and contain no NUL")
         self.instructions.encode("utf-8")
-        if type(self.recent_turns) is not int or not 0 <= self.recent_turns <= 128:
+        if not 0 <= self.recent_turns <= 128:
             raise ValueError("recent_turns must be 0 to 128")
-        if type(self.tool_chars) is not int or (self.tool_chars != 0 and not 256 <= self.tool_chars <= 65536):
+        if self.tool_chars != 0 and not 256 <= self.tool_chars <= 65536:
             raise ValueError("tool_chars must be 0 or 256 to 65536")
 
     @property
@@ -54,7 +58,7 @@ class Policy:
         marker = "\n[truncated]"
         for message in messages[start:]:
             if (self.tool_chars and message.role == "tool" and len(message.content) > self.tool_chars
-                    and not message.content.startswith("ok harness-policy\n")):
+                    and not message.content.startswith(("ok harness-policy\n", "ok history\n"))):
                 message = replace(message, content=message.content[:self.tool_chars - len(marker)] + marker)
             view.append(message)
         return tuple(view)
@@ -95,6 +99,7 @@ def _policy(data: object) -> Policy:
 def _probe(policy: Policy) -> dict:
     from minion.loop import Message, Read
 
+    policy.validate()
     opening = (Message("system", "runtime"), Message("user", "task"))
     turn = (Message("assistant", "", (Read("a"), Read("b"))),
             Message("tool", "ok read\n" + "x" * 1000), Message("tool", "error read\nmissing"))

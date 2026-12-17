@@ -90,8 +90,12 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), before)
 
     def test_invalid_policy_cannot_change_runtime_settings(self):
-        for change in ({"recent_turns": True}, {"recent_turns": -1}, {"instructions": "x" * 4097},
-                       {"tool_chars": 1}, {"max_steps": 1000}, {"command": "echo bad"}):
+        for change in ({"recent_turns": -1}, {"instructions": "x" * 4097}, {"tool_chars": 1}):
+            call = HarnessCall.parse({"action": "test", "policy": self.test_call.arguments()["policy"] | change})
+            _, messages = self.play((self.test_call, call, self.activate))
+            self.assertTrue(messages[-3].content.startswith("error harness-policy"))
+            self.assertIn("test this revision first", messages[-2].content)
+        for change in ({"recent_turns": True}, {"max_steps": 1000}, {"command": "echo bad"}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 HarnessCall.parse({"action": "test", "policy": self.test_call.arguments()["policy"] | change})
         self.assertFalse(self.path.exists())
@@ -181,3 +185,119 @@ class HarnessTests(unittest.TestCase):
         _, messages = self.play((Exec("echo bad > .minion/harness.json"),))
         self.assertTrue(messages[-2].content.startswith("error exec"))
         self.assertEqual(self.path.read_bytes(), before)
+
+    def history(self):
+        from minion.history import History
+
+        log = History(self.root / "runs.sqlite")
+        self.addCleanup(log.close)
+        return log
+
+    def test_projected_history_pages_and_details_retain_valid_json(self):
+        from minion.loop import HistoryRead
+
+        log = self.history()
+        run(Recorder((Read("missing"),)), self.boundary, "x" * 500, history=log, source="script")
+        prior = log.runs()[0].run_id
+        model = Recorder((self.test_call, self.activate), (HistoryRead(), HistoryRead(prior)))
+        result = run(model, self.boundary, "history", self_modify=True, history=log, source="script")
+        for index, key in [(-2, "runs"), (-1, "steps")]:
+            with self.subTest(key=key):
+                content = model.seen[-1][index].content
+                self.assertIn(key, json.loads(content.split("\n", 1)[1]))
+                self.assertEqual(content, result.messages[index - 1].content)
+                self.assertGreater(len(content), self.policy.tool_chars)
+
+    def test_chat_corrects_rejected_policy_and_activates_in_same_run(self):
+        log = self.history()
+        requests = []
+        invalid = self.test_call.arguments()
+        invalid["policy"]["tool_chars"] = 128
+        valid = self.test_call.arguments()
+
+        class Transport:
+            def post(self, url, headers, body, timeout):
+                requests.append(json.loads(body))
+                if len(requests) == 1:
+                    args = invalid
+                elif len(requests) == 2:
+                    args = valid
+                elif len(requests) == 3:
+                    report = json.loads(requests[-1]["messages"][-1]["content"].split("\n")[1])
+                    args = {"action": "activate", "revision": report["revision"]}
+                else:
+                    return 200, b'{"choices":[{"message":{"content":"done"}}]}'
+                call = {"function": {"name": "harness-policy", "arguments": args}}
+                return 200, json.dumps({"choices": [{"message": {"tool_calls": [call]}}]}).encode()
+
+        model = ChatModel(LlamaCpp("http://localhost", "m"), Transport(), self_modify=True)
+        result = run(model, self.boundary, "task", self_modify=True, history=log, source="llama")
+        self.assertEqual(result.status, "finished")
+        self.assertIn("256", requests[1]["messages"][-1]["content"])
+        self.assertEqual(requests[0]["messages"][0], requests[1]["messages"][0])
+        self.assertIn(self.policy.instructions, requests[3]["messages"][0]["content"])
+        steps = log.runs()[0].steps
+        self.assertEqual(json.loads(dict(steps[0].calls[0].args)["policy"]), invalid["policy"])
+        self.assertFalse(steps[1].ok)
+        self.assertTrue(steps[3].ok)
+
+    def test_revisions_follow_requests_and_transitions(self):
+        from minion.loop import ModelError
+
+        class FailsAfterTurns(Recorder):
+            def complete(self, messages):
+                turn = super().complete(messages)
+                if not turn.calls:
+                    raise ModelError("offline")
+                return turn
+
+        log = self.history()
+        self.play((self.test_call, self.activate))
+        model = FailsAfterTurns((HarnessCall("rollback"),), (self.test_call, self.activate),
+                                (HarnessCall("reset"),))
+        run(model, self.boundary, "test", self_modify=True, history=log, source="llama")
+        summary = json.loads(log.page_json(1, 0))["runs"][0]
+        default, active = Policy().revision, self.policy.revision
+        self.assertTrue(summary["self_modify"])
+        self.assertEqual(summary["initial_policy_revision"], active)
+        self.assertEqual(summary["final_policy_revision"], default)
+        detail = json.loads(log.run_json(summary["run_id"], 50, 0))
+        self.assertEqual([s["policy_revision"] for s in detail["steps"] if s["kind"].startswith("model")],
+                         [active, default, active, default])
+        self.assertEqual(detail["steps"][-1]["kind"], "model_failed")
+        self.assertEqual([(s["action"], s["previous_revision"], s["policy_revision"])
+                          for s in detail["steps"] if s["kind"] == "policy_transition"],
+                         [("rollback", active, default), ("activate", default, active), ("reset", active, default)])
+
+    def test_recovery_disabled_and_legacy_records_are_distinct(self):
+        log = self.history()
+        legacy = log.start("old", "", "script")
+        log.model_turn(legacy, 1, None, "done", ())
+        log.finish(legacy, "finished", "done", 1)
+        self.play((self.test_call, self.activate))
+        run(Recorder(), self.boundary, "disabled", history=log, source="script")
+        self.path.write_text("{")
+        run(Recorder(), self.boundary, "recovered", history=log, source="script", self_modify=True)
+        old, disabled, recovered = json.loads(log.page_json(3, 0))["runs"]
+        self.assertNotIn("self_modify", old)
+        self.assertNotIn("policy_revision", json.loads(log.run_json(legacy, 1, 0))["steps"][0])
+        self.assertFalse(disabled["self_modify"])
+        self.assertEqual(disabled["initial_policy_revision"], Policy().revision)
+        first = json.loads(log.run_json(recovered["run_id"], 1, 0))["steps"][0]
+        self.assertEqual(first["action"], "recovery")
+        self.assertIsNone(first["previous_revision"])
+        self.assertEqual(first["policy_revision"], Policy().revision)
+
+    def test_recovery_uses_last_enabled_revision_for_this_workspace_only(self):
+        log = self.history()
+        run(Recorder((self.test_call, self.activate)), self.boundary, "activate", history=log,
+            source="script", self_modify=True)
+        other = self.root / "other"
+        other.mkdir()
+        run(Recorder(), Boundary.create(other), "other", history=log, source="script", self_modify=True)
+        run(Recorder(), self.boundary, "disabled", history=log, source="script")
+        self.path.write_text("{")
+        run(Recorder(), self.boundary, "recover", history=log, source="script", self_modify=True)
+        event = log.runs()[-1].steps[0]
+        self.assertEqual(event.previous_revision, self.policy.revision)
+        self.assertEqual(event.policy_revision, Policy().revision)
