@@ -35,6 +35,8 @@ class ToolRecord:
         _name(self.name)
         _text("description", self.description, 1024)
         _text("command", self.command, 4096)
+        if "\0" in self.command:
+            raise ValueError("command is invalid")
 
 
 @dataclass(frozen=True)

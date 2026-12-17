@@ -64,7 +64,9 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(outputs[:4], ["ok save_tool\necho_input", f"ok echo_input\nexit 0\n{value}",
                                       "error echo_input\ninput is invalid", "error echo_input\ninput is too long"])
         self.assertIn("protected", outputs[4])
-        shell.assert_called_once_with(Boundary.create(self.root, (self.path.parent,)), command, 30, input=value)
+        boundary = shell.call_args.args[0]
+        self.assertIn(self.path.parent, boundary.protected)
+        shell.assert_called_once_with(boundary, command, 30, input=value)
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux sandbox")
     def test_live_commands(self):
@@ -79,12 +81,59 @@ class CatalogTests(unittest.TestCase):
         self.assertTrue(outputs[5].startswith("error exec"))
         self.assertEqual(Catalog(self.path).tools(), self.catalog.tools())
 
-    def cli(self, *calls):
+    def cli(self, *calls, options=("--history", "log/db")):
         script = self.root / "turns.jsonl"
         script.write_text(json.dumps({"calls": calls}) + '\n{"text":"done"}\n')
         return subprocess.run([sys.executable, "-c", "import minion; raise SystemExit(minion.main())",
                                "--root", str(self.root), "--script", str(script),
-                               "--history", "log/db", "task"], capture_output=True, text=True)
+                               *options, "task"], capture_output=True, text=True)
+
+    def test_explicit_protection_blocks_both_saves_but_allows_reads(self):
+        tool = dict(tool="save_tool", name="show", description="show", command="true")
+        skill = dict(tool="save_skill", name="plan", body="original")
+        self.assertEqual(self.cli(tool, skill, options=()).returncode, 0)
+        before = self.path.read_bytes()
+        for path in (".minion/catalog.json", ".minion", "."):
+            with self.subTest(path=path):
+                result = self.cli(tool | {"command": "false"}, skill | {"body": "changed"},
+                                  dict(tool="skill", name="plan"), options=("--protected", path))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.path.read_bytes(), before)
+        history = History(self.path.parent / "history.sqlite")
+        try:
+            runs = history.runs()
+            self.assertEqual(len(runs), 4)
+            for record in runs:
+                steps = [(s.tool, s.ok) for s in record.steps if isinstance(s, ToolStep)]
+                if len(steps) == 3:
+                    self.assertEqual(steps, [("save_tool", False), ("save_skill", False), ("skill", True)])
+        finally:
+            history.close()
+
+    def test_invalid_command_preserves_previous_tool_and_is_rejected_on_load(self):
+        self.catalog.save_tool("show", "show", "true")
+        before = self.path.read_bytes()
+        self.assertEqual(self.play(SaveTool("show", "show", "bad\0command")),
+                         ["error save_tool\ncommand is invalid"])
+        self.assertEqual(self.catalog.tool("show").command, "true")
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(Catalog(self.path).tool("show").command, "true")
+        data = json.loads(before)
+        data["tools"][0]["command"] = "bad\0command"
+        self.path.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "catalog is invalid"):
+            Catalog(self.path)
+
+    def test_history_cannot_occupy_catalog_path(self):
+        for path in (self.path, self.path / "history.sqlite"):
+            with self.subTest(path=path):
+                result = self.cli(options=("--history", str(path.relative_to(self.root))))
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("history and catalog", result.stderr)
+                self.assertFalse(self.path.parent.exists())
+        result = self.cli(dict(tool="save_skill", name="plan", body="ok"), options=())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(Catalog(self.path).skill("plan").body, "ok")
 
     def test_cli_validates_before_run_and_reloads(self):
         save = dict(tool="save_tool", name="ping", description="ping", command="true")

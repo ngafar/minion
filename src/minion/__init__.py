@@ -62,8 +62,8 @@ def main(argv: list[str] | None = None) -> int:
         history_path = _history_file(args.root, args.history)
         boundary = Boundary.create(args.root, tuple(protected))
         catalog_path = boundary.root / ".minion" / "catalog.json"
-        if history_path == catalog_path:
-            raise ValueError("history and catalog must be separate files")
+        if history_path.is_relative_to(catalog_path):
+            raise ValueError("history and catalog paths conflict")
         catalog = Catalog(catalog_path)
         if args.script is not None:
             model = _load_script(args.script, catalog)
@@ -77,8 +77,9 @@ def main(argv: list[str] | None = None) -> int:
             model = ChatModel(Frontier(args.frontier, args.model, api_key), catalog=catalog)
             model_name = args.model
             source = "frontier"
-        if _protect_history(args.root, history_path, protected):
-            boundary = Boundary.create(args.root, tuple(protected))
+        history_path.parent.mkdir(parents=True, exist_ok=True)
+        if history_path.parent.is_relative_to(boundary.root):
+            boundary = boundary.protect_runtime_directory(history_path.parent)
         history = History(history_path)
         result = run(
             model,
@@ -122,15 +123,6 @@ def _history_file(root: Path, given: Path | None) -> Path:
     if history_path.parent == resolved_root:
         raise ValueError("history file must be in a subdirectory of the workspace")
     return history_path
-
-
-def _protect_history(root: Path, history_path: Path, protected: list[Path]) -> bool:
-    parent = history_path.parent
-    parent.mkdir(parents=True, exist_ok=True)
-    if not parent.is_relative_to(root.resolve()):
-        return False
-    protected.append(parent)
-    return True
 
 
 def _mode_rejected(args: argparse.Namespace) -> bool:

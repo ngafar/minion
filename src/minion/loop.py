@@ -175,8 +175,7 @@ def run(
         if directory != boundary.root / ".minion" or directory.resolve() != directory:
             raise BoundaryError("catalog must be in the workspace .minion directory")
         directory.mkdir(exist_ok=True)
-        if directory not in boundary.protected:
-            boundary = Boundary.create(boundary.root, (*boundary.protected, directory))
+        boundary = boundary.protect_runtime_directory(directory)
         if catalog.tools():
             prompt += " Saved tools: " + ", ".join(t.name for t in catalog.tools()) + "."
         if catalog.skills():
@@ -270,6 +269,7 @@ def _dispatch(boundary: Boundary, call: Call, timeout: float, history: History |
                 if skill is None:
                     raise BoundaryError(f"unknown skill {call.name}")
                 return f"ok skill\n{skill.body}"
+            boundary.check_catalog_write(catalog.path)
             if isinstance(call, SaveTool):
                 catalog.save_tool(call.name, call.description, call.command)
             else:

@@ -29,6 +29,8 @@ The agent can read any path inside the workspace. It cannot write outside the wo
 
 Minion keeps one catalog per workspace in `.minion/catalog.json`, even with a custom `--history`. Run one writer at a time. Saving an existing name updates it in place. The catalog accepts up to 32 tools and 32 skills. Names match `[a-z][a-z0-9_]{0,31}` and cannot shadow built-ins.
 
+To keep an existing catalog read-only, pass `--protected .minion/catalog.json`. Protecting a parent directory has the same effect. You can still read skills and use saved tools. A history path cannot point to the catalog or a path beneath it.
+
 For example, run this script to save a command and a short procedure.
 
 ```jsonl
