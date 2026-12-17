@@ -27,6 +27,7 @@ def main(argv: list[str] | None = None) -> int:
     from minion.boundary import Boundary, BoundaryError
     from minion.catalog import Catalog
     from minion.chat import ChatModel, Frontier, LlamaCpp
+    from minion.harness import FILES
     from minion.history import History
     from minion.loop import run
 
@@ -40,6 +41,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--frontier")
     parser.add_argument("--model")
     parser.add_argument("--history", type=Path)
+    parser.add_argument("--self-modify", action="store_true", help="enable workspace harness policies")
     parser.add_argument("task", nargs="?")
     args = parser.parse_args(argv)
     if args.root is None or args.task is None or _mode_rejected(args):
@@ -64,17 +66,19 @@ def main(argv: list[str] | None = None) -> int:
         catalog_path = boundary.root / ".minion" / "catalog.json"
         if history_path.is_relative_to(catalog_path):
             raise ValueError("history and catalog paths conflict")
+        if any(history_path.is_relative_to(catalog_path.parent / name) for name in FILES):
+            raise ValueError("history and harness paths conflict")
         catalog = Catalog(catalog_path)
         if args.script is not None:
             model = _load_script(args.script, catalog)
             model_name = ""
             source = "script"
         elif args.llama is not None:
-            model = ChatModel(LlamaCpp(args.llama, args.model), catalog=catalog)
+            model = ChatModel(LlamaCpp(args.llama, args.model), catalog=catalog, self_modify=args.self_modify)
             model_name = args.model
             source = "llama"
         else:
-            model = ChatModel(Frontier(args.frontier, args.model, api_key), catalog=catalog)
+            model = ChatModel(Frontier(args.frontier, args.model, api_key), catalog=catalog, self_modify=args.self_modify)
             model_name = args.model
             source = "frontier"
         history_path.parent.mkdir(parents=True, exist_ok=True)
@@ -91,6 +95,7 @@ def main(argv: list[str] | None = None) -> int:
             model_name=model_name,
             source=source,
             catalog=catalog,
+            self_modify=args.self_modify,
         )
     except (BoundaryError, ValueError, OSError, sqlite3.Error) as exc:
         print(exc, file=sys.stderr)
@@ -162,5 +167,6 @@ def _parse_turn(payload: object, catalog: Catalog) -> ModelTurn:
     for item in calls:
         if not isinstance(item, dict):
             raise ValueError("a call must be a JSON object")
-        parsed.append(parse_call(item.get("tool"), item, catalog))
+        tool = item.pop("tool", None)
+        parsed.append(parse_call(tool, item, catalog))
     return ModelTurn(text, tuple(parsed))

@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass
 from typing import Mapping, Protocol
 
 from minion.catalog import Catalog
+from minion.harness import HarnessCall
 from minion.history import Usage
 from minion.loop import Call, Message, ModelError, ModelTurn, Saved, parse_call, tool_name
 
@@ -50,6 +51,35 @@ _TOOLS = [
     _schema("save_skill", "name", "body"),
     _schema("skill", "name", optional=True),
 ]
+
+
+_HARNESS = {
+    "type": "function",
+    "function": {
+        "name": "harness-policy",
+        "description": "Inspect, test a complete replacement policy, activate its tested revision, rollback or reset.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["inspect", "test", "activate", "rollback", "reset"]},
+                "revision": {"type": "string", "description": "Required only for activate."},
+                "policy": {
+                    "type": "object",
+                    "description": "Required only for test. Zero retains all turns or all tool text.",
+                    "properties": {
+                        "instructions": {"type": "string", "maxLength": 4096},
+                        "recent_turns": {"type": "integer", "minimum": 0, "maximum": 128},
+                        "tool_chars": {"type": "integer", "description": "0 or 256 to 65536"},
+                    },
+                    "required": ["instructions", "recent_turns", "tool_chars"],
+                    "additionalProperties": False,
+                },
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+    },
+}
 
 
 def _present(value: str, label: str) -> None:
@@ -110,7 +140,9 @@ class ChatModel:
         transport: Transport | None = None,
         timeout: float = 120,
         catalog: Catalog | None = None,
+        self_modify: bool = False,
     ) -> None:
+        self._self_modify = self_modify
         self._catalog = catalog
         self._endpoint = endpoint
         self._transport = _UrllibTransport() if transport is None else transport
@@ -125,6 +157,8 @@ class ChatModel:
         if isinstance(endpoint, Frontier):
             headers["Authorization"] = f"Bearer {endpoint.api_key}"
         tools = _TOOLS.copy()
+        if self._self_modify:
+            tools.append(_HARNESS)
         if self._catalog is not None:
             tools.extend(_schema(t.name, "input", optional=True, description=t.description)
                          for t in self._catalog.tools())
@@ -170,7 +204,12 @@ def _history(messages: tuple[Message, ...]) -> list[dict[str, object]]:
         tool_calls = []
         for call in message.calls:
             name = tool_name(call)
-            fields = {"input": call.input} if isinstance(call, Saved) else asdict(call)
+            if isinstance(call, HarnessCall):
+                fields = call.arguments()
+            elif isinstance(call, Saved):
+                fields = {"input": call.input}
+            else:
+                fields = asdict(call)
             call_id = f"call_{next_id}"
             next_id += 1
             pending.append(call_id)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import stat
 import tempfile
@@ -11,6 +12,7 @@ from typing import Protocol
 
 from minion.boundary import Boundary, BoundaryError, resolve_package_read
 from minion.catalog import Catalog
+from minion.harness import GUIDE, Guardian, HarnessCall
 from minion.history import PAGE_DEFAULT, CallRecord, History, Usage
 from minion.sandbox import run_command
 
@@ -90,10 +92,12 @@ class Saved:
     input: str = ""
 
 
-Call = Read | Edit | Exec | Source | HistoryRead | SaveTool | SaveSkill | SkillRead | Saved
+Call = Read | Edit | Exec | Source | HistoryRead | SaveTool | SaveSkill | SkillRead | Saved | HarnessCall
 
 
 def parse_call(tool: object, item: Mapping[str, object], catalog: Catalog | None) -> Call:
+    if tool == "harness-policy":
+        return HarnessCall.parse(dict(item))
     if tool == "read" and isinstance(item.get("path"), str):
         return Read(item["path"])
     if tool == "edit" and all(isinstance(item.get(key), str) for key in ("path", "old", "new")):
@@ -166,20 +170,28 @@ def run(
     model_name: str = "",
     source: str = "",
     catalog: Catalog | None = None,
+    self_modify: bool = False,
 ) -> RunResult:
     if max_steps < 1:
         raise ValueError("max_steps must be at least 1")
     prompt = SYSTEM
-    if catalog is not None:
-        directory = catalog.path.parent
-        if directory != boundary.root / ".minion" or directory.resolve() != directory:
-            raise BoundaryError("catalog must be in the workspace .minion directory")
+    if catalog is not None or self_modify:
+        directory = boundary.root / ".minion"
+        if directory.resolve() != directory or (catalog is not None and catalog.path.parent != directory):
+            raise BoundaryError("runtime state must be in the workspace .minion directory")
         directory.mkdir(exist_ok=True)
         boundary = boundary.protect_runtime_directory(directory)
+    if catalog is not None:
         if catalog.tools():
             prompt += " Saved tools: " + ", ".join(t.name for t in catalog.tools()) + "."
         if catalog.skills():
             prompt += " Skills: " + ", ".join(s.name for s in catalog.skills()) + "."
+    guardian = None
+    if self_modify:
+        guardian = Guardian(boundary)
+        prompt += GUIDE
+        if guardian.recovered:
+            prompt += " Startup recovered a fallback policy. Inspect it before making changes."
     tick = None
     run_id = ""
     started_run = 0.0
@@ -191,7 +203,10 @@ def run(
     for _ in range(max_steps):
         started = tick() if tick is not None else 0.0
         try:
-            turn = model.complete(tuple(messages))
+            request = tuple(messages)
+            if guardian is not None:
+                request = guardian.active.project(request)
+            turn = model.complete(request)
         except (ModelStopped, ModelError) as exc:
             text = str(exc)
             if history is not None and tick is not None:
@@ -214,7 +229,7 @@ def run(
             return RunResult("finished", turn.text, tuple(messages))
         for call in turn.calls:
             started_tool = tick() if tick is not None else 0.0
-            output = _dispatch(boundary, call, timeout, history, catalog)
+            output = _dispatch(boundary, call, timeout, history, catalog, guardian)
             if history is not None and tick is not None:
                 history.tool_result(run_id, tool_name(call), output.startswith("ok "), _millis(tick, started_tool))
             messages.append(Message("tool", output))
@@ -228,10 +243,15 @@ def _millis(clock: Callable[[], float], started: float) -> int:
 
 
 def _call_record(call: Call) -> CallRecord:
+    if isinstance(call, HarnessCall):
+        return CallRecord(tool_name(call), tuple((k, v if isinstance(v, str) else json.dumps(v))
+                                                 for k, v in call.arguments().items()))
     return CallRecord(tool_name(call), tuple((k, str(v)) for k, v in asdict(call).items()))
 
 
 def tool_name(call: Call) -> str:
+    if isinstance(call, HarnessCall):
+        return "harness-policy"
     if isinstance(call, Read):
         return "read"
     if isinstance(call, Edit):
@@ -253,8 +273,15 @@ def tool_name(call: Call) -> str:
     raise TypeError(type(call).__name__)
 
 
-def _dispatch(boundary: Boundary, call: Call, timeout: float, history: History | None, catalog: Catalog | None) -> str:
+def _dispatch(
+    boundary: Boundary, call: Call, timeout: float, history: History | None,
+    catalog: Catalog | None, guardian: Guardian | None,
+) -> str:
     try:
+        if isinstance(call, HarnessCall):
+            if guardian is None:
+                raise BoundaryError("self-modification is disabled")
+            return f"ok harness-policy\n{guardian.handle(call)}"
         if isinstance(call, Read):
             return f"ok read\n{_read(boundary, call)}"
         if isinstance(call, Edit):
@@ -269,7 +296,7 @@ def _dispatch(boundary: Boundary, call: Call, timeout: float, history: History |
                 if skill is None:
                     raise BoundaryError(f"unknown skill {call.name}")
                 return f"ok skill\n{skill.body}"
-            boundary.check_catalog_write(catalog.path)
+            boundary.check_runtime_write(catalog.path)
             if isinstance(call, SaveTool):
                 catalog.save_tool(call.name, call.description, call.command)
             else:

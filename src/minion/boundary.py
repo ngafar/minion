@@ -42,7 +42,7 @@ class Boundary:
             return self
         return Boundary(self.root, (*self.protected, path), (*self._runtime_only, path))
 
-    def check_catalog_write(self, path: Path) -> None:
+    def check_runtime_write(self, path: Path) -> None:
         for protected in self.protected:
             if protected not in self._runtime_only and path.is_relative_to(protected):
                 raise BoundaryError(f"{path} is protected")
