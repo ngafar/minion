@@ -175,3 +175,62 @@ class SelectorTests(unittest.TestCase):
         turn = (Message("assistant", "", (Read("a"),)), Message("tool", "ok read\nabc"))
         policy = Policy(selector="if kept < 3 and kept_chars < 20:\n    keep()")
         self.assertEqual(policy.project(self.opening + turn * 5), self.opening + turn * 2)
+
+    def test_double_fallback_then_replacement_rolls_back_to_defaults_after_restart(self):
+        from minion.harness import Guardian
+
+        for name in ("A", "B"):
+            bad = Policy(name, selector='if age > 2 and chars < "unknown":\n    keep()')
+            self.play((HarnessCall("test", bad), HarnessCall("activate", revision=bad.revision)))
+        guardian = Guardian(self.boundary)
+        before = [path.read_bytes() for path in guardian.paths]
+        turn = (Message("assistant", "", (Read("a"),)), Message("tool", "ok read\nvalue"))
+        conversation = self.opening + turn * 4
+        self.assertEqual(guardian.project(conversation), conversation)
+        self.assertEqual(guardian.active, Policy())
+        self.assertEqual([path.read_bytes() for path in guardian.paths], before)
+
+        corrected = Policy("C", selector="keep()")
+        guardian.handle(HarnessCall("test", corrected))
+        guardian.handle(HarnessCall("activate", revision=corrected.revision))
+        self.assertEqual(guardian.previous, Policy())
+        restarted = Guardian(self.boundary)
+        self.assertEqual(restarted.active, corrected)
+        restarted.handle(HarnessCall("rollback"))
+        self.assertEqual(restarted.active, Policy())
+        self.assertEqual(Guardian(self.boundary).active, Policy())
+
+    def test_boolean_operators_return_operands_and_short_circuit(self):
+        turn = (Message("assistant", "", (Read("a"),)), Message("tool", "ok read\nvalue"))
+        original = self.opening + turn * 4
+        for condition in ('(call.path or "none") == "a"', '(call.path and "other") == "other"',
+                          '(call.path or age < "invalid") == "a"', '("" and age < "invalid") == ""',
+                          '("" or 0 or call.path) == "a"', '(call.path and 3 and 7) == 7'):
+            with self.subTest(condition=condition):
+                source = f"for call in calls:\n    if {condition}:\n        keep()"
+                self.assertEqual(Policy(selector=source).project(original), original)
+
+    def test_legacy_slots_without_parent_revision_still_roll_back(self):
+        directory = self.root / ".minion"
+        directory.mkdir()
+        for generation, filename in enumerate(("harness.json", "harness.alt.json"), 1):
+            policy = Policy(f"generation {generation}")
+            (directory / filename).write_text(json.dumps({
+                "generation": generation, "revision": policy.revision, "policy": policy.fields(),
+            }))
+        seen, _ = self.play((HarnessCall("rollback"),))
+        self.assertIn("generation 2", seen[0][0].content)
+        self.assertIn("generation 1", seen[1][0].content)
+        self.assertIn("generation 1", self.play()[0][0][0].content)
+
+    def test_oversized_unicode_policy_is_rejected_before_activation(self):
+        prefix = "keep() #"
+        oversized = Policy("🙂" * 4096, selector=prefix + "🙂" * (4096 - len(prefix)))
+        _, full = self.play((HarnessCall("test", oversized), HarnessCall("activate", revision=oversized.revision)))
+        self.assertTrue(full[-3].content.startswith("error harness-policy"))
+        self.assertIn("32768 bytes", full[-3].content)
+        self.assertIn("test this revision first", full[-2].content)
+        self.assertFalse((self.root / ".minion/harness.json").exists())
+        fits = Policy("🙂" * 4096, selector=prefix + "🙂" * 3800)
+        _, full = self.play((HarnessCall("test", fits), HarnessCall("activate", revision=fits.revision)))
+        self.assertIn(fits.revision, full[-2].content)

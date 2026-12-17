@@ -56,9 +56,18 @@ def _expression(node: ast.expr, in_loop: bool):
             operand = _expression(value, in_loop)
             return lambda state: not operand(state)
         case ast.BoolOp(op=op, values=values):
-            combine = all if isinstance(op, ast.And) else any
+            stop_when = isinstance(op, ast.Or)
             parts = [_expression(value, in_loop) for value in values]
-            return lambda state: combine(part(state) for part in parts)
+
+            def boolean(state):
+                result = parts[0](state)
+                for part in parts[1:]:
+                    if bool(result) == stop_when:
+                        break
+                    result = part(state)
+                return result
+
+            return boolean
         case ast.Compare(left=a, ops=[op], comparators=[b]) if type(op) in _COMPARE:
             compare = _COMPARE[type(op)]
             left, right = _expression(a, in_loop), _expression(b, in_loop)

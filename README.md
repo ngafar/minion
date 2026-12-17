@@ -78,7 +78,7 @@ For a reproducible example, save the following as `policy.jsonl` and run `uv run
 {"text":"done"}
 ```
 
-Minion alternates writes between `.minion/harness.json` and `.minion/harness.alt.json`. Run one writer per workspace. On startup Minion checks the contents and conversation behavior of both versions, then uses the newest valid one or the built-in defaults. Explicitly protecting either file or a parent directory blocks policy writes. The revision hash identifies content. It cannot establish who wrote a policy.
+Minion alternates writes between `.minion/harness.json` and `.minion/harness.alt.json`. Each saved policy records the revision it replaced so rollback survives a restart after a runtime fallback. Testing checks the complete UTF-8 file against the 32 KiB storage limit. Run one writer per workspace. On startup Minion checks the contents and conversation behavior of both versions, then uses the newest valid one or the built-in defaults. Explicitly protecting either file or a parent directory blocks policy writes. The revision hash identifies content. It cannot establish who wrote a policy.
 
 If a proposal has the right field types but invalid limits or instructions, the guardian returns a tool error. The model can correct and retest it in the same run. A failed test clears the pending candidate and leaves the active policy unchanged.
 
@@ -112,7 +112,7 @@ Minion interprets this Python subset once per completed turn, newest first, with
 | `for call in calls:` | Inspect `call.tool`, `call.path` (empty if absent), `call.failed` and `call.chars`. |
 | `remember(call.path)`, `seen(call.path)` | Record or check an exact path string during the current selection pass. |
 
-Use `if`, `elif`, `else`, boolean operators, single comparisons, and string, integer or boolean literals. The interpreter only exposes the operations above. It checks even unreachable branches and does not run source through Python's `eval` or `exec`. Imports, arbitrary calls, nested loops, file access, and network access are unavailable.
+Use `if`, `elif`, `else`, boolean operators, single comparisons, and string, integer or boolean literals. As in Python, `and` and `or` short-circuit and return the last operand evaluated. The interpreter only exposes the operations above. It checks even unreachable branches and does not run source through Python's `eval` or `exec`. Imports, arbitrary calls, nested loops, file access, and network access are unavailable.
 
 Source is limited to 4096 characters and 256 syntax nodes. Nodes multiplied by the number of assistant and tool messages must fit a 100,000-unit work limit. A runtime error or budget overrun triggers a `fallback` history event. Minion tries the previous policy, then the built-in defaults. The fallback lasts for this run. Inspect `fallback_reason` and activate a corrected policy or reset to persist a change.
 
