@@ -161,7 +161,8 @@ class ChatTests(unittest.TestCase):
             ),
         )
         self.assertEqual(model.complete((Message("user", "task"),)), ModelTurn("used", ()))
-        self.assertEqual(model.complete((Message("user", "task"),)), ModelTurn("", ()))
+        with self.assertRaisesRegex(ModelError, "empty model response"):
+            model.complete((Message("user", "task"),))
 
     def test_source_and_history_round_trip(self) -> None:
         calls = [

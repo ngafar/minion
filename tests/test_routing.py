@@ -40,6 +40,52 @@ class RoutingTests(unittest.TestCase):
         finally:
             history.close()
 
+    def test_empty_answers_preserve_usage_and_trigger_escalation(self):
+        self.start([reply(text=t) for t in (None, "", " \t\n")], [reply(text="recovered")])
+        for _ in range(3):
+            code, stdout, stderr = self.run_task()
+            self.assertEqual((code, stdout), (1, ""))
+            self.assertIn("empty model response", stderr)
+        self.assertEqual(self.run_task(), (0, "recovered\n", ""))
+        self.assertEqual((len(self.local.requests), len(self.remote.requests)), (3, 1))
+        records = self.records()
+        for record in records[:3]:
+            self.assertEqual(record["status"], "incomplete")
+            self.assertEqual(record["steps"][0]["kind"], "model_failed")
+            for item in (record, record["steps"][0]):
+                self.assertEqual((item["prompt_tokens"], item["completion_tokens"]), (10, 3))
+        route = records[3]["steps"][0]["route"]
+        self.assertEqual(route["reason"], "local_below_target")
+        self.assertEqual((route["local_samples"], route["local_successes"]), (3, 0))
+
+    def test_blank_content_with_valid_calls_is_a_success(self):
+        (self.root / "a").write_text("ok")
+        responses = []
+        for content in (None, "", " \n"):
+            responses.extend([reply(("read", {"path": "a"}), text=content, reason="tool_calls"), reply()])
+        self.start(responses + [reply(text="local")], [])
+        for _ in range(3):
+            self.assertEqual(self.run_task()[0], 0)
+        self.assertEqual(self.run_task()[1], "local\n")
+        route = self.records()[-1]["steps"][0]["route"]
+        self.assertEqual((route["reason"], route["local_successes"]), ("local_on_target", 3))
+        self.assertFalse(self.remote.requests)
+
+    def test_legacy_blank_turns_do_not_inflate_local_success(self):
+        from minion.history import Route
+        from minion.routing import Adaptive, Router, RoutingPolicy
+
+        config = Adaptive(object(), object(), "small", "large", 1)
+        history = History(self.root / "legacy.sqlite")
+        self.addCleanup(history.close)
+        route = Route("llama", "small", "general", "start", "local_first", 1, 0, 0, 0, 0)
+        for answer in ("", " ", "\t"):
+            run_id = history.start("task", "small / large", "adaptive", routing_scope=config.scope(self.root))
+            history.model_turn(run_id, 1, None, answer, (), route=route)
+            history.finish(run_id, "finished", answer, 1)
+        _, choice = Router(config, self.root, history).choose(RoutingPolicy())
+        self.assertEqual((choice.source, choice.local_successes), ("frontier", 0))
+
     def test_local_first_escalation_and_cap(self):
         missing = reply(("read", {"path": "missing"}))
         self.start([missing, reply()], [missing], "1")

@@ -71,7 +71,12 @@ class Router:
             if isinstance(step, (ModelStep, ModelFailure)):
                 pending = step.route
                 count = len(step.calls) if isinstance(step, ModelStep) else 0
-                ok = isinstance(step, ModelStep) and not (step is last_model and record.status == "max_steps")
+                # Older logs can contain blank terminal turns marked finished.
+                ok = (
+                    isinstance(step, ModelStep)
+                    and bool(step.calls or step.text.strip())
+                    and not (step is last_model and record.status == "max_steps")
+                )
             elif isinstance(step, ToolStep) and pending:
                 count -= 1
                 ok = ok and step.ok

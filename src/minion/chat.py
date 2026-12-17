@@ -269,7 +269,11 @@ def _turn(payload: object, catalog: Catalog | None) -> ModelTurn:
     usage = _usage(payload)
     try:
         _check_stop(first, message)
-        return ModelTurn(_text(message), _calls(message, catalog), usage)
+        text = _text(message)
+        calls = _calls(message, catalog)
+        if not calls and not text.strip():
+            raise ModelError("empty model response")
+        return ModelTurn(text, calls, usage)
     except ModelError as exc:
         raise ModelError(str(exc), usage) from None
 

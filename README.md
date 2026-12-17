@@ -165,7 +165,7 @@ Use the same `--task-kind` label for comparable work. The default is `general`. 
 - Once there are three local samples in a context, try frontier if local success falls below 80%. Prefer local when both models have enough samples and local does at least as well. After four consecutive frontier calls in that context, probe local again.
 - On a transport failure or HTTP 408, 429 or 5xx, retry once with the other model if both limits allow. No tools run on a failed attempt. Refusals and filtered replies end the run.
 
-A successful observation means the model returned a terminal answer or all requested tools succeeded. A failed model call, a failed tool or exhausting the step limit on the last tool turn counts against that model. These signals measure execution reliability. They cannot verify correctness, and tool failures can come from the environment. Check actual task results alongside the recorded usage and latency.
+A successful observation means the model returned a nonblank terminal answer or all requested tools succeeded. A blank answer with no tool calls ends the run as incomplete and retains reported token usage. The router also counts blank terminal answers in older logs as failures. A failed model call, a failed tool or exhausting the step limit on the last tool turn counts against that model. These signals measure execution reliability. They cannot verify correctness, and tool failures can come from the environment. Check actual task results alongside the recorded usage and latency.
 
 Run details expose a `route` on each adaptive model turn and failure. It includes the model, provider, context, reason, sample counts, successes and remaining frontier calls. The API key is sent only to the frontier endpoint.
 
