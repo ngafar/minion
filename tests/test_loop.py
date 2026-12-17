@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 import minion.boundary as boundary_module
@@ -693,7 +694,7 @@ class LoopTests(unittest.TestCase):
                 setup.finish(healthy, "finished", "healthy-done", 1)
             finally:
                 setup.close()
-            with sqlite3.connect(path) as conn:
+            with closing(sqlite3.connect(path)) as conn, conn:
                 conn.execute(
                     "UPDATE events SET payload = ? WHERE run_id = ? AND kind = 'model_turn'",
                     ("[]", prior),
@@ -769,7 +770,7 @@ class LoopTests(unittest.TestCase):
                 history.finish(second, "finished", "new-done", 1)
             finally:
                 history.close()
-            with sqlite3.connect(path) as conn:
+            with closing(sqlite3.connect(path)) as conn, conn:
                 conn.execute(
                     "UPDATE events SET payload = ? WHERE run_id = ? AND kind = 'run_started'",
                     ("[]", first),
