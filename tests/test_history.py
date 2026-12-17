@@ -13,6 +13,7 @@ from minion.history import (
     History,
     ModelFailure,
     ModelStep,
+    RESPONSE_BUDGET,
     RecordedRun,
     ToolStep,
     Usage,
@@ -386,6 +387,32 @@ class RunHistoryTests(unittest.TestCase):
 
 
 class RenderHistoryTests(unittest.TestCase):
+    def test_many_calls_stay_inside_the_response_budget(self) -> None:
+        calls = tuple(
+            CallRecord("edit", (("path", "f.txt"), ("old", "z"), ("new", "z"))) for _ in range(2000)
+        )
+        recorded = RecordedRun(
+            "run-1",
+            "task",
+            "m",
+            "script",
+            "finished",
+            "ok",
+            1,
+            1,
+            1,
+            0,
+            (ModelStep(1, Usage(1, 1, 0), "go", calls),),
+        )
+        raw = render_history((recorded,), "run-1", 1, 0)
+        body = json.loads(raw)
+        self.assertLessEqual(len(raw.encode()), RESPONSE_BUDGET)
+        self.assertEqual(RESPONSE_BUDGET, 32 * 1024)
+        self.assertTrue(body["truncated"])
+        self.assertLess(len(body["steps"][0]["calls"]), 2000)
+        self.assertEqual(body["step_count"], 1)
+        self.assertEqual(len(recorded.steps[0].calls), 2000)
+
     def test_list_omits_steps_and_detail_includes_each_kind(self) -> None:
         task = "caf\u00e9"
         finished = RecordedRun(
