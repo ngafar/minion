@@ -14,6 +14,7 @@ from minion.boundary import Boundary, BoundaryError, resolve_package_read
 from minion.catalog import Catalog
 from minion.harness import GUIDE, Guardian, HarnessCall, Policy
 from minion.history import PAGE_DEFAULT, CallRecord, History, Usage
+from minion.routing import Adaptive, Router, RoutingPolicy
 from minion.sandbox import run_command
 
 SYSTEM = (
@@ -143,9 +144,10 @@ class ModelStopped(Exception):
 
 
 class ModelError(Exception):
-    def __init__(self, message: str, usage: Usage | None = None) -> None:
+    def __init__(self, message: str, usage: Usage | None = None, *, retryable: bool = False) -> None:
         super().__init__(message)
         self.usage = usage
+        self.retryable = retryable
 
 
 @dataclass(frozen=True)
@@ -160,7 +162,7 @@ class Model(Protocol):
 
 
 def run(
-    model: Model,
+    model: Model | Adaptive,
     boundary: Boundary,
     task: str,
     max_steps: int = 16,
@@ -175,6 +177,16 @@ def run(
     if max_steps < 1:
         raise ValueError("max_steps must be at least 1")
     prompt = SYSTEM
+    router = None
+    if isinstance(model, Adaptive):
+        if history is None:
+            raise ValueError("adaptive routing requires history")
+        router = Router(model, boundary.root, history)
+        model_name, source = f"{model.local_model} / {model.frontier_model}", "adaptive"
+        prompt += (
+            " Adaptive mode may switch between local and frontier models. History steps show routing decisions. "
+            "Success measures responses and tool outcomes. It does not establish task correctness."
+        )
     if catalog is not None or self_modify:
         directory = boundary.root / ".minion"
         if directory.resolve() != directory or (catalog is not None and catalog.path.parent != directory):
@@ -201,11 +213,13 @@ def run(
         run_id = history.start(
             task, model_name, source, self_modify=self_modify, policy_revision=revision,
             workspace=boundary.root, recovered=guardian is not None and guardian.recovered,
+            routing_scope=router.scope if router else None,
         )
         started_run = tick()
     messages = [Message("system", prompt), Message("user", task)]
-    for _ in range(max_steps):
+    for step_index in range(max_steps):
         started = tick() if tick is not None else 0.0
+        route = None
         try:
             request = tuple(messages)
             if guardian is not None:
@@ -218,12 +232,20 @@ def run(
                 if guardian.fallback_reason:
                     notice = " Using a fallback policy for this run. " + guardian.fallback_reason
                     request = (Message("system", request[0].content + notice), *request[1:])
-            turn = model.complete(request)
+            if router:
+                policy = guardian.active.routing if guardian else None
+                selected, route = router.choose(policy or RoutingPolicy())
+            else:
+                selected = model
+            turn = selected.complete(request)
         except (ModelStopped, ModelError) as exc:
             text = str(exc)
             if history is not None and tick is not None:
                 usage = exc.usage if isinstance(exc, ModelError) else None
-                history.model_failed(run_id, _millis(tick, started), text, usage, policy_revision=revision)
+                history.model_failed(run_id, _millis(tick, started), text, usage, policy_revision=revision, route=route)
+                if (router and route and isinstance(exc, ModelError) and exc.retryable
+                        and step_index + 1 < max_steps and router.retry_failure(route)):
+                    continue
                 history.finish(run_id, "incomplete", text, _millis(tick, started_run), policy_revision=revision)
             return RunResult("incomplete", text, tuple(messages))
         if history is not None and tick is not None:
@@ -233,23 +255,27 @@ def run(
                 turn.usage,
                 turn.text,
                 tuple(_call_record(call) for call in turn.calls),
-                policy_revision=revision,
+                policy_revision=revision, route=route,
             )
         messages.append(Message("assistant", turn.text, turn.calls))
         if not turn.calls:
             if history is not None and tick is not None:
                 history.finish(run_id, "finished", turn.text, _millis(tick, started_run), policy_revision=revision)
             return RunResult("finished", turn.text, tuple(messages))
+        all_ok = True
         for call in turn.calls:
             started_tool = tick() if tick is not None else 0.0
             output = _dispatch(boundary, call, timeout, history, catalog, guardian)
+            ok = output.startswith("ok ")
+            all_ok = all_ok and ok
             if history is not None and tick is not None:
-                ok = output.startswith("ok ")
                 history.tool_result(run_id, tool_name(call), ok, _millis(tick, started_tool))
                 if ok and guardian and isinstance(call, HarnessCall) and call.action in ("activate", "rollback", "reset"):
                     previous, revision = revision, guardian.active.revision
                     history.policy_transition(run_id, call.action, previous, revision)
             messages.append(Message("tool", output))
+        if router and route:
+            router.observe(route, all_ok)
     if history is not None and tick is not None:
         history.finish(run_id, "max_steps", "", _millis(tick, started_run), policy_revision=revision)
     return RunResult("max_steps", "", tuple(messages))

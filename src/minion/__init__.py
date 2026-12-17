@@ -30,6 +30,7 @@ def main(argv: list[str] | None = None) -> int:
     from minion.harness import FILES
     from minion.history import History
     from minion.loop import run
+    from minion.routing import Adaptive
 
     parser = argparse.ArgumentParser(prog="minion")
     parser.add_argument("--root", type=Path)
@@ -40,6 +41,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--llama")
     parser.add_argument("--frontier")
     parser.add_argument("--model")
+    parser.add_argument("--adaptive", action="store_true", help="route turns between llama.cpp and frontier")
+    parser.add_argument("--local-model")
+    parser.add_argument("--frontier-model")
+    parser.add_argument("--max-frontier-calls", type=int, help="hard per-run attempt limit in adaptive mode")
+    parser.add_argument("--task-kind", help="group similar adaptive tasks for routing history")
     parser.add_argument("--history", type=Path)
     parser.add_argument("--self-modify", action="store_true", help="enable workspace harness policies")
     parser.add_argument("task", nargs="?")
@@ -48,7 +54,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_usage(sys.stderr)
         return 2
     api_key = ""
-    if args.frontier is not None:
+    if args.frontier is not None and args.max_frontier_calls != 0:
         found = os.environ.get("MINION_API_KEY")
         if not found:
             print("MINION_API_KEY is unset or empty", file=sys.stderr)
@@ -73,6 +79,17 @@ def main(argv: list[str] | None = None) -> int:
             model = _load_script(args.script, catalog)
             model_name = ""
             source = "script"
+        elif args.adaptive:
+            settings = {"catalog": catalog, "self_modify": args.self_modify}
+            local = ChatModel(LlamaCpp(args.llama, args.local_model), **settings)
+            remote = None
+            if args.max_frontier_calls:
+                remote = ChatModel(Frontier(args.frontier, args.frontier_model, api_key), **settings)
+            model = Adaptive(local, remote, args.local_model, args.frontier_model, args.max_frontier_calls,
+                             args.task_kind if args.task_kind is not None else "general",
+                             (args.llama.rstrip("/"), args.frontier.rstrip("/")))
+            model_name = ""
+            source = "adaptive"
         elif args.llama is not None:
             model = ChatModel(LlamaCpp(args.llama, args.model), catalog=catalog, self_modify=args.self_modify)
             model_name = args.model
@@ -131,6 +148,14 @@ def _history_file(root: Path, given: Path | None) -> Path:
 
 
 def _mode_rejected(args: argparse.Namespace) -> bool:
+    if args.adaptive:
+        return not (
+            args.script is None and args.model is None and args.llama and args.frontier
+            and args.local_model and args.frontier_model
+            and args.max_frontier_calls is not None and args.max_frontier_calls >= 0
+        )
+    if any(value is not None for value in (args.local_model, args.frontier_model, args.max_frontier_calls, args.task_kind)):
+        return True
     count = (args.script is not None) + (args.llama is not None) + (args.frontier is not None)
     if count != 1:
         return True

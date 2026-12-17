@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from minion.boundary import Boundary, BoundaryError
+from minion.routing import RoutingPolicy
 from minion.selector import SelectorError, select
 
 if TYPE_CHECKING:
@@ -32,6 +33,7 @@ class Policy:
     recent_turns: int = 0
     tool_chars: int = 0
     selector: str = ""
+    routing: RoutingPolicy | None = None
 
     def __post_init__(self):
         if not isinstance(self.instructions, str) or type(self.recent_turns) is not int or type(self.tool_chars) is not int:
@@ -44,9 +46,13 @@ class Policy:
         data = asdict(self)
         if not self.selector:
             del data["selector"]
+        if self.routing is None:
+            del data["routing"]
         return data
 
     def validate(self) -> None:
+        if self.routing is not None:
+            self.routing.validate()
         if self.selector and self.recent_turns:
             raise ValueError("use recent_turns=0 with a selector")
         if len(self.instructions) > 4096 or "\0" in self.instructions:
@@ -111,8 +117,13 @@ class HarnessCall:
 
 def _policy(data: object) -> Policy:
     required = {"instructions", "recent_turns", "tool_chars"}
-    if not isinstance(data, dict) or data.keys() - {"selector"} != required:
+    if not isinstance(data, dict) or data.keys() - {"selector", "routing"} != required:
         raise ValueError("expected instructions, recent_turns and tool_chars")
+    if "routing" in data:
+        routing = data["routing"]
+        if not isinstance(routing, dict) or routing.keys() != {"min_samples", "success_target", "probe_interval"}:
+            raise ValueError("expected min_samples, success_target and probe_interval")
+        data = {**data, "routing": RoutingPolicy(**routing)}
     return Policy(**data)
 
 
