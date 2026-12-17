@@ -26,7 +26,7 @@ _OUTPUT_CAP = 65536
 _ESCAPE = re.compile(r"\\([0-7]{3})")
 
 
-def run_command(boundary: Boundary, command: str, timeout: float) -> tuple[int, str]:
+def run_command(boundary: Boundary, command: str, timeout: float, input: str | None = None) -> tuple[int, str]:
     boundary.assert_exec_safe()
     if shutil.which("unshare") is None:
         raise BoundaryError("unshare is not available")
@@ -43,7 +43,7 @@ def run_command(boundary: Boundary, command: str, timeout: float) -> tuple[int, 
             "minion.sandbox",
         ],
         cwd=_launch_cwd(str(boundary.root)),
-        env=_child_env(boundary, command),
+        env=_child_env(boundary, command, input),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         start_new_session=True,
@@ -182,7 +182,7 @@ class _PathBeneath(ctypes.Structure):
     _fields_ = [("allowed_access", ctypes.c_uint64), ("parent_fd", ctypes.c_int32)]
 
 
-def _child_env(boundary: Boundary, command: str) -> dict[str, str]:
+def _child_env(boundary: Boundary, command: str, input: str | None = None) -> dict[str, str]:
     kept = ("PATH", "HOME", "LANG", "LC_ALL", "TERM", "USER", "LOGNAME")
     env = {key: os.environ[key] for key in kept if key in os.environ}
     if "PATH" not in env:
@@ -190,6 +190,8 @@ def _child_env(boundary: Boundary, command: str) -> dict[str, str]:
     env["MINION_ROOT"] = str(boundary.root)
     env["MINION_PROTECTED"] = json.dumps([str(path) for path in boundary.protected])
     env["MINION_COMMAND"] = command
+    if input is not None:
+        env["MINION_INPUT"] = input
     return env
 
 

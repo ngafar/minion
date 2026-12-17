@@ -31,6 +31,21 @@ def resolve_package_read(raw: str, root: Path | None = None) -> Path:
 class Boundary:
     root: Path
     protected: tuple[Path, ...]
+    _runtime_only: tuple[Path, ...] = ()
+
+    def protect_runtime_directory(self, directory: Path) -> Boundary:
+        """Add a sandbox restriction without granting exceptions to user protections."""
+        path = directory.resolve()
+        if not path.is_relative_to(self.root) or not path.is_dir():
+            raise BoundaryError(f"{path} is not a workspace directory")
+        if path in self.protected:
+            return self
+        return Boundary(self.root, (*self.protected, path), (*self._runtime_only, path))
+
+    def check_catalog_write(self, path: Path) -> None:
+        for protected in self.protected:
+            if protected not in self._runtime_only and path.is_relative_to(protected):
+                raise BoundaryError(f"{path} is protected")
 
     @staticmethod
     def create(root: Path, protected: tuple[Path, ...] = ()) -> Boundary:

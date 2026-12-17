@@ -497,7 +497,8 @@ class CliTests(unittest.TestCase):
             self.assertEqual(code, 0, stderr)
             self.assertEqual(stdout.strip(), "done")
             self.assertEqual(target.read_text(), "two")
-            self.assertFalse((root / ".minion").exists())
+            self.assertTrue((root / ".minion").is_dir())
+            self.assertFalse((root / ".minion/history.sqlite").exists())
             recorded = _runs(outside)[0]
             self.assertEqual(recorded.status, "finished")
             self.assertEqual(recorded.source, "script")
