@@ -70,6 +70,17 @@ _HARNESS = {
                         "instructions": {"type": "string", "maxLength": 4096},
                         "recent_turns": {"type": "integer", "minimum": 0, "maximum": 128},
                         "tool_chars": {"type": "integer", "description": "0 or 256 to 65536"},
+                        "routing": {
+                            "type": "object",
+                            "description": "Adaptive mode only. Omit for local-first defaults (3, 80, 4).",
+                            "properties": {
+                                "min_samples": {"type": "integer", "minimum": 1, "maximum": 16},
+                                "success_target": {"type": "integer", "minimum": 1, "maximum": 100},
+                                "probe_interval": {"type": "integer", "minimum": 1, "maximum": 16},
+                            },
+                            "required": ["min_samples", "success_target", "probe_interval"],
+                            "additionalProperties": False,
+                        },
                         "selector": {
                             "type": "string",
                             "maxLength": 4096,
@@ -184,10 +195,12 @@ class ChatModel:
         url = f"{endpoint.base_url.rstrip('/')}/v1/chat/completions"
         try:
             status, payload = self._transport.post(url, headers, body, self._timeout)
-        except (OSError, http.client.HTTPException, ValueError):
+        except (OSError, http.client.HTTPException):
+            raise ModelError("request failed", retryable=True) from None
+        except ValueError:
             raise ModelError("request failed") from None
         if status < 200 or status > 299:
-            raise ModelError(f"HTTP {status}")
+            raise ModelError(f"HTTP {status}", retryable=status in (408, 429) or 500 <= status < 600)
         try:
             parsed = json.loads(payload)
         except (json.JSONDecodeError, UnicodeDecodeError, TypeError):
@@ -256,7 +269,11 @@ def _turn(payload: object, catalog: Catalog | None) -> ModelTurn:
     usage = _usage(payload)
     try:
         _check_stop(first, message)
-        return ModelTurn(_text(message), _calls(message, catalog), usage)
+        text = _text(message)
+        calls = _calls(message, catalog)
+        if not calls and not text.strip():
+            raise ModelError("empty model response")
+        return ModelTurn(text, calls, usage)
     except ModelError as exc:
         raise ModelError(str(exc), usage) from None
 

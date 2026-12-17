@@ -5,7 +5,8 @@ import hashlib
 import json
 import sqlite3
 import uuid
-from dataclasses import dataclass
+from collections.abc import Iterator
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -24,12 +25,27 @@ class CallRecord:
 
 
 @dataclass(frozen=True)
+class Route:
+    source: str
+    model: str
+    task_kind: str
+    context: str
+    reason: str
+    frontier_remaining: int
+    local_samples: int
+    local_successes: int
+    frontier_samples: int
+    frontier_successes: int
+
+
+@dataclass(frozen=True)
 class ModelStep:
     latency_ms: int
     usage: Usage | None
     text: str
     calls: tuple[CallRecord, ...]
     policy_revision: str | None = None
+    route: Route | None = None
 
 
 @dataclass(frozen=True)
@@ -45,6 +61,7 @@ class ModelFailure:
     error: str
     usage: Usage | None
     policy_revision: str | None = None
+    route: Route | None = None
 
 
 @dataclass(frozen=True)
@@ -75,7 +92,7 @@ class RecordedRun:
     final_policy_revision: str | None = None
 
 
-_SOURCES = ("script", "llama", "frontier")
+_SOURCES = ("script", "llama", "frontier", "adaptive")
 _STATUSES = ("finished", "incomplete", "max_steps")
 PAGE_DEFAULT = 10
 PAGE_MAX = 50
@@ -114,6 +131,24 @@ def _revision_fields(revision: str | None) -> dict[str, str]:
     return {} if revision is None else {"policy_revision": revision}
 
 
+def _route_fields(route: Route | None) -> dict:
+    return {"route": asdict(route)} if route else {}
+
+
+def _route(payload: dict[str, object]) -> Route | None:
+    if "route" not in payload:
+        return None
+    raw = payload["route"]
+    if not isinstance(raw, dict):
+        raise ValueError("invalid route")
+    return Route(
+        _string(raw, "source"), _string(raw, "model"), _string(raw, "task_kind"),
+        _string(raw, "context"), _string(raw, "reason"), _integer(raw, "frontier_remaining"),
+        _integer(raw, "local_samples"), _integer(raw, "local_successes"),
+        _integer(raw, "frontier_samples"), _integer(raw, "frontier_successes"),
+    )
+
+
 class History:
     def __init__(self, path: str | Path) -> None:
         self._conn = sqlite3.connect(path)
@@ -127,12 +162,14 @@ class History:
     def start(
         self, task: str, model: str, source: str, *,
         self_modify: bool | None = None, policy_revision: str | None = None,
-        workspace: Path | None = None, recovered: bool = False,
+        workspace: Path | None = None, recovered: bool = False, routing_scope: str | None = None,
     ) -> str:
         if source not in _SOURCES:
             raise ValueError(f"unknown source {source}")
         run_id = uuid.uuid4().hex
         payload: dict[str, object] = {"task": task, "model": model, "source": source}
+        if routing_scope is not None:
+            payload["routing_scope"] = routing_scope
         if self_modify is not None:
             payload["self_modify"] = self_modify
         previous = None
@@ -145,6 +182,26 @@ class History:
         if recovered and policy_revision is not None:
             self.policy_transition(run_id, "recovery", previous, policy_revision)
         return run_id
+
+    def routing_runs(self, scope: str) -> Iterator[RecordedRun]:
+        """Use matching adaptive runs from a bounded window, oldest first."""
+        rows = self._conn.execute(
+            "SELECT run_id, payload FROM events WHERE kind = 'run_started' ORDER BY id DESC LIMIT 256"
+        )
+        ids = []
+        for run_id, raw in rows:
+            try:
+                if _object(raw).get("routing_scope") == scope:
+                    ids.append(run_id)
+            except ValueError:
+                continue
+            if len(ids) == 64:
+                break
+        for run_id in reversed(ids):
+            try:
+                yield self.recorded_one(run_id)
+            except ValueError:
+                continue
 
     def _last_revision(self, workspace_id: str) -> str | None:
         # One custom history database may contain runs from several workspaces.
@@ -175,7 +232,7 @@ class History:
         usage: Usage | None,
         text: str,
         calls: tuple[CallRecord, ...],
-        *, policy_revision: str | None = None,
+        *, policy_revision: str | None = None, route: Route | None = None,
     ) -> None:
         self._append(
             run_id,
@@ -185,6 +242,7 @@ class History:
                 "text": text,
                 "calls": [{"tool": call.tool, "args": call.args} for call in calls],
                 **_token_fields(usage),
+                **_route_fields(route),
                 **_revision_fields(policy_revision),
             },
         )
@@ -201,12 +259,13 @@ class History:
 
     def model_failed(
         self, run_id: str, latency_ms: int, error: str, usage: Usage | None, *,
-        policy_revision: str | None = None,
+        policy_revision: str | None = None, route: Route | None = None,
     ) -> None:
         self._append(
             run_id,
             "model_failed",
-            {"latency_ms": latency_ms, "error": error, **_token_fields(usage), **_revision_fields(policy_revision)},
+            {"latency_ms": latency_ms, "error": error, **_token_fields(usage),
+             **_revision_fields(policy_revision), **_route_fields(route)},
         )
 
     def finish(
@@ -434,6 +493,7 @@ def _model_step(payload: dict[str, object]) -> ModelStep:
         _string(payload, "text"),
         _calls(payload.get("calls")),
         _optional_revision(payload),
+        _route(payload),
     )
 
 
@@ -446,7 +506,7 @@ def _tool_step(payload: dict[str, object]) -> ToolStep:
 
 def _failure(payload: dict[str, object]) -> ModelFailure:
     return ModelFailure(_integer(payload, "latency_ms"), _string(payload, "error"),
-                        _stored_usage(payload), _optional_revision(payload))
+                        _stored_usage(payload), _optional_revision(payload), _route(payload))
 
 
 def _stored_usage(payload: dict[str, object]) -> Usage | None:
@@ -746,6 +806,7 @@ def _render_step(step: Step) -> dict[str, object]:
             "text": text,
             **_token_fields(step.usage),
             **_revision_fields(step.policy_revision),
+            **_route_fields(step.route),
             "calls": calls,
         }
         if cut:
@@ -764,6 +825,7 @@ def _render_step(step: Step) -> dict[str, object]:
             "error": error,
             **_token_fields(step.usage),
             **_revision_fields(step.policy_revision),
+            **_route_fields(step.route),
         }
         if cut:
             body["truncated"] = True

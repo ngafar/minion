@@ -4,6 +4,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -87,7 +88,7 @@ class HistoryTests(unittest.TestCase):
                     ),
                 ),
             )
-            with sqlite3.connect(path) as conn:
+            with closing(sqlite3.connect(path)) as conn, conn:
                 self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "delete")
                 stamp = conn.execute("SELECT at FROM events ORDER BY id LIMIT 1").fetchone()[0]
             parsed = datetime.fromisoformat(stamp)
@@ -194,7 +195,7 @@ class HistoryTests(unittest.TestCase):
                 history.start("task", "m", "script")
             finally:
                 history.close()
-            with sqlite3.connect(path) as conn:
+            with closing(sqlite3.connect(path)) as conn, conn:
                 conn.execute("UPDATE events SET payload = ? WHERE kind = 'run_started'", ("[]",))
             reopened = History(path)
             try:

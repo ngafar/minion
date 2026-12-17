@@ -179,7 +179,8 @@ class CatalogTests(unittest.TestCase):
             def post(self, url, headers, body, timeout):
                 requests.append(json.loads(body))
                 calls = [{"function": {"name": name, "arguments": json.dumps(args)}} for name, args in next(replies)]
-                return 200, json.dumps({"choices": [{"message": {"tool_calls": calls}}]}).encode()
+                message = {"tool_calls": calls} if calls else {"content": "done"}
+                return 200, json.dumps({"choices": [{"message": message}]}).encode()
 
         self.catalog.save_skill("plan", "secret body")
         model = ChatModel(LlamaCpp("http://localhost", "test"), Transport(), catalog=self.catalog)

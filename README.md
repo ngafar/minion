@@ -82,7 +82,7 @@ Minion alternates writes between `.minion/harness.json` and `.minion/harness.alt
 
 If a proposal has the right field types but invalid limits or instructions, the guardian returns a tool error. The model can correct and retest it in the same run. A failed test clears the pending candidate and leaves the active policy unchanged.
 
-The checks verify conversation structure and tool pairing. They cannot predict whether a policy will improve task quality. The policy cannot change sandbox permissions, choose models, or change step limits.
+The checks verify conversation structure and tool pairing. They cannot predict whether a policy will improve task quality. The policy cannot change sandbox permissions, configured endpoints, model IDs or runtime limits.
 
 ### Write a context selector
 
@@ -141,6 +141,41 @@ MINION_API_KEY=KEY uv run minion --root . --frontier https://api.openai.com --mo
 ```
 
 `minion` posts each turn to `{base}/v1/chat/completions`. `{base}` is the `--frontier` URL. The request includes the `--model` id.
+
+## Route turns between two models
+
+Use `--adaptive` to let Minion choose between llama.cpp and a frontier model on each turn. The existing single-model modes stay fixed. In adaptive mode, **either provider may receive the projected conversation**, including code, tool results and earlier model responses. Use only endpoints you trust with that data.
+
+With `MINION_API_KEY` set, try a run with at most two frontier requests.
+
+```bash
+uv run minion --root . --adaptive \
+  --llama http://127.0.0.1:8080 --local-model LOCAL_ID \
+  --frontier https://api.openai.com --frontier-model FRONTIER_ID \
+  --max-frontier-calls 2 --task-kind tests "Add regression tests for the parser"
+```
+
+Both model IDs, both URLs and the call limit are required. Set the limit to zero for a local-only baseline using the same routing history. Zero requires no API key and creates no frontier client. The cap counts attempts, including failures. It does not cap tokens or money. Each attempt also consumes one `--max-steps` slot.
+
+### How the router learns
+
+Use the same `--task-kind` label for comparable work. The default is `general`. The router separates observations by workspace, endpoint pair, model IDs and label. It loads up to 64 matching adaptive runs among the 256 most recent starts. For each context (opening turn, after successful tools, after a tool error), it keeps the last 32 observations, including the current run.
+
+- Start locally. After a local tool error, try the frontier model for recovery. After a frontier tool error, return to local.
+- Once there are three local samples in a context, try frontier if local success falls below 80%. Prefer local when both models have enough samples and local does at least as well. After four consecutive frontier calls in that context, probe local again.
+- On a transport failure or HTTP 408, 429 or 5xx, retry once with the other model if both limits allow. No tools run on a failed attempt. Refusals and filtered replies end the run.
+
+A successful observation means the model returned a nonblank terminal answer or all requested tools succeeded. A blank answer with no tool calls ends the run as incomplete and retains reported token usage. The router also counts blank terminal answers in older logs as failures. A failed model call, a failed tool or exhausting the step limit on the last tool turn counts against that model. These signals measure execution reliability. They cannot verify correctness, and tool failures can come from the environment. Check actual task results alongside the recorded usage and latency.
+
+Run details expose a `route` on each adaptive model turn and failure. It includes the model, provider, context, reason, sample counts, successes and remaining frontier calls. The API key is sent only to the frontier endpoint.
+
+With `--self-modify`, Minion can propose different thresholds through the existing policy test and activation workflow. For example, this complete policy waits for five samples, targets 90% success and probes local after three frontier calls.
+
+```json
+{"instructions":"","recent_turns":0,"tool_chars":0,"routing":{"min_samples":5,"success_target":90,"probe_interval":3}}
+```
+
+The sample count and probe interval each accept 1–16. The percentage accepts 1–100. Omitting `routing` restores the defaults. A policy cannot enable adaptive mode or increase the frontier call limit.
 
 ## History
 
