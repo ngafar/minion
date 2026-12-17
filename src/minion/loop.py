@@ -209,7 +209,15 @@ def run(
         try:
             request = tuple(messages)
             if guardian is not None:
-                request = guardian.active.project(request)
+                request = guardian.project(request)
+                current = guardian.active.revision
+                if current != revision:
+                    if history is not None:
+                        history.policy_transition(run_id, "fallback", revision, current)
+                    revision = current
+                if guardian.fallback_reason:
+                    notice = " Using a fallback policy for this run. " + guardian.fallback_reason
+                    request = (Message("system", request[0].content + notice), *request[1:])
             turn = model.complete(request)
         except (ModelStopped, ModelError) as exc:
             text = str(exc)

@@ -82,7 +82,47 @@ Minion alternates writes between `.minion/harness.json` and `.minion/harness.alt
 
 If a proposal has the right field types but invalid limits or instructions, the guardian returns a tool error. The model can correct and retest it in the same run. A failed test clears the pending candidate and leaves the active policy unchanged.
 
-The checks verify conversation structure and tool pairing. They cannot predict whether a policy will improve task quality. The policy cannot execute code, change sandbox permissions, choose models, or change step limits.
+The checks verify conversation structure and tool pairing. They cannot predict whether a policy will improve task quality. The policy cannot change sandbox permissions, choose models, or change step limits.
+
+### Write a context selector
+
+With `--self-modify`, Minion can write a program that decides which turns to send on the next request. Put the source in the optional `selector` string of a complete policy and set `recent_turns` to zero. The usual test, activation, inspection and rollback actions apply. Omitting the selector preserves the original policy format and revision IDs.
+
+For example, this selector keeps failed turns and the newest read of each path. It keeps a short record of successful commands.
+
+```python
+if failed:
+    keep()
+for call in calls:
+    if call.tool == "read" and not seen(call.path):
+        remember(call.path)
+        keep()
+    elif call.tool == "exec":
+        brief()
+```
+
+Minion interprets this Python subset once per completed turn, newest first, with fresh state for each request. It sends selected turns in their original order. The newest turn is always kept. Older turns default to omission. Each decision covers the assistant message and **all** its tool results together.
+
+| Operation | Meaning |
+| --- | --- |
+| `keep()` | Retain the turn. Takes precedence over `brief()`. |
+| `brief()` | Keep the calls and shorten successful results to their status and any command exit code. Errors and structured history and policy responses are preserved. |
+| `age`, `failed`, `chars` | Zero-based turn age, whether any call failed, and total tool result characters. |
+| `kept`, `kept_chars` | Count and result characters of newer selected turns after shortening and before `tool_chars` clipping. |
+| `for call in calls:` | Inspect `call.tool`, `call.path` (empty if absent), `call.failed` and `call.chars`. |
+| `remember(call.path)`, `seen(call.path)` | Record or check an exact path string during the current selection pass. |
+
+Use `if`, `elif`, `else`, boolean operators, single comparisons, and string, integer or boolean literals. The interpreter only exposes the operations above. It checks even unreachable branches and does not run source through Python's `eval` or `exec`. Imports, arbitrary calls, nested loops, file access, and network access are unavailable.
+
+Source is limited to 4096 characters and 256 syntax nodes. Nodes multiplied by the number of assistant and tool messages must fit a 100,000-unit work limit. A runtime error or budget overrun triggers a `fallback` history event. Minion tries the previous policy, then the built-in defaults. The fallback lasts for this run. Inspect `fallback_reason` and activate a corrected policy or reset to persist a change.
+
+To try a smaller example, save this as `selector.jsonl` and run `uv run minion --root . --self-modify --script selector.jsonl "Keep failed turns and the last two turns"` in a scratch workspace.
+
+```jsonl
+{"calls":[{"tool":"harness-policy","action":"test","policy":{"instructions":"","recent_turns":0,"tool_chars":0,"selector":"if failed or age < 2:\n    keep()"}}]}
+{"calls":[{"tool":"harness-policy","action":"activate","revision":"515ba40b87961b4e6a151f7ae774491be8598ec34b7647d706720d4732fa7960"}]}
+{"text":"done"}
+```
 
 ## Run against llama.cpp
 

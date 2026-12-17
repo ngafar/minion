@@ -70,6 +70,17 @@ _HARNESS = {
                         "instructions": {"type": "string", "maxLength": 4096},
                         "recent_turns": {"type": "integer", "minimum": 0, "maximum": 128},
                         "tool_chars": {"type": "integer", "description": "0 or 256 to 65536"},
+                        "selector": {
+                            "type": "string",
+                            "maxLength": 4096,
+                            "description": (
+                                "Optional Python subset, once per turn newest first. Set recent_turns=0. "
+                                "Newest always kept. Older turns omitted unless keep() or brief(). "
+                                "Use if/elif/else, comparisons, and/or/not, age, failed, chars, kept, kept_chars. "
+                                "Inside for call in calls: use call.tool, call.path, call.failed, call.chars, "
+                                "seen(call.path), remember(call.path). Example: if failed or age < 2:\n    keep()"
+                            ),
+                        },
                     },
                     "required": ["instructions", "recent_turns", "tool_chars"],
                     "additionalProperties": False,
